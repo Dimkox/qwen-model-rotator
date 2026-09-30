@@ -45,3 +45,12 @@ def isolated_log(tmp_path, monkeypatch):
     log = tmp_path / "logs" / "rotator.log"
     monkeypatch.setattr(rotlog, "LOG", log)
     return log
+
+
+@pytest.fixture
+def ds_models(qhome, tmp_path, monkeypatch):
+    """Token-limited (DashScope) models list; token rotation applies only to these."""
+    p = tmp_path / "models-ds.txt"
+    p.write_text("qwen-a\nqwen-b\nqwen-c\n")
+    monkeypatch.setattr(r, "DEFAULT_MODELS", p)
+    return r.load_models(p, False)

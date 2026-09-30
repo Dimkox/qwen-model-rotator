@@ -64,43 +64,67 @@ def test_apply_model_keeps_other_settings(qhome):
     assert out["modelProviders"]["anthropic"] == [{"id": "x"}]
 
 
-def test_maybe_rotate_below_threshold_stays(qhome, monkeypatch):
-    models = r.load_models(r.DEFAULT_MODELS, False)
+def test_maybe_rotate_below_threshold_stays(ds_models, qhome, monkeypatch):
+    r.atomic_write(r.SETTINGS, r.apply_model(settings(qhome), "qwen-a"))
     monkeypatch.setattr(r, "measure", lambda model, since: 10)
-    info = r.maybe_rotate(models, 100, dry=False)
-    assert info["rotated"] is False
-    assert info["model"] == "vendor/a:free"
-    assert settings(qhome)["model"]["name"] == "vendor/a:free"
+    info = r.maybe_rotate(ds_models, 100, dry=False)
+    assert info["rotated"] is False and info["model"] == "qwen-a"
 
 
-def test_maybe_rotate_over_threshold_moves_to_next_and_writes_state(qhome, monkeypatch):
-    models = r.load_models(r.DEFAULT_MODELS, False)
-    s = r.apply_model(settings(qhome), "vendor/a:free")
-    r.atomic_write(r.SETTINGS, s)
+def test_maybe_rotate_over_threshold_moves_to_next_and_writes_state(ds_models, qhome, monkeypatch):
+    r.atomic_write(r.SETTINGS, r.apply_model(settings(qhome), "qwen-a"))
     monkeypatch.setattr(r, "measure", lambda model, since: 500)
-    info = r.maybe_rotate(models, 100, dry=False)
-    assert info["rotated"] is True and info["from"] == "vendor/a:free" and info["model"] == "vendor/b:free"
+    info = r.maybe_rotate(ds_models, 100, dry=False)
+    assert info["rotated"] is True and info["from"] == "qwen-a" and info["model"] == "qwen-b"
     s = settings(qhome)
-    assert s["model"]["name"] == "vendor/b:free"
-    assert s["modelProviders"]["openai"][0]["envKey"] == "OPENROUTER_API_KEY"
+    assert s["model"]["name"] == "qwen-b"
+    assert s["modelProviders"]["openai"][0]["envKey"] == "DASHSCOPE_API_KEY"
     state = json.loads(r.STATE.read_text())
-    assert state["model"] == "vendor/b:free" and state["index"] == 1 and state["prev"] == "vendor/a:free"
+    assert state["model"] == "qwen-b" and state["index"] == 1 and state["prev"] == "qwen-a"
 
 
-def test_maybe_rotate_wraps_around(qhome, monkeypatch):
-    models = r.load_models(r.DEFAULT_MODELS, False)
-    r.atomic_write(r.SETTINGS, r.apply_model(settings(qhome), "vendor/c:free"))
+def test_maybe_rotate_wraps_around(ds_models, qhome, monkeypatch):
+    r.atomic_write(r.SETTINGS, r.apply_model(settings(qhome), "qwen-c"))
     monkeypatch.setattr(r, "measure", lambda model, since: 500)
-    assert r.maybe_rotate(models, 100, dry=False)["model"] == "vendor/a:free"
+    assert r.maybe_rotate(ds_models, 100, dry=False)["model"] == "qwen-a"
 
 
-def test_maybe_rotate_dry_run_does_not_write(qhome, monkeypatch):
+def test_maybe_rotate_dry_run_does_not_write(ds_models, qhome, monkeypatch):
+    r.atomic_write(r.SETTINGS, r.apply_model(settings(qhome), "qwen-a"))
+    monkeypatch.setattr(r, "measure", lambda model, since: 500)
+    assert r.maybe_rotate(ds_models, 100, dry=True)["rotated"] is True
+    assert settings(qhome)["model"]["name"] == "qwen-a"
+
+
+def test_openrouter_models_never_rotate_by_tokens(qhome, monkeypatch):
+    """Regression: resumed sessions blew past 999k tokens in minutes and qwen restarted in a loop."""
     models = r.load_models(r.DEFAULT_MODELS, False)
     r.atomic_write(r.SETTINGS, r.apply_model(settings(qhome), "vendor/a:free"))
-    monkeypatch.setattr(r, "measure", lambda model, since: 500)
-    info = r.maybe_rotate(models, 100, dry=True)
-    assert info["rotated"] is True
+    monkeypatch.setattr(r, "measure", lambda model, since: 50_000_000)
+    info = r.maybe_rotate(models, 100, dry=False)
+    assert info["rotated"] is False and info["token_limited"] is False
     assert settings(qhome)["model"]["name"] == "vendor/a:free"
+
+
+def test_token_limited():
+    assert r.token_limited("qwen3.7-plus") is True
+    assert r.token_limited("nvidia/nemotron-3-ultra-550b-a55b:free") is False
+
+
+def test_with_yolo_added_by_default(monkeypatch):
+    monkeypatch.delenv("QWEN_ROT_YOLO", raising=False)
+    assert r.with_yolo(["-p", "hi"]) == ["--yolo", "-p", "hi"]
+
+
+def test_with_yolo_respects_user_choice(monkeypatch):
+    monkeypatch.delenv("QWEN_ROT_YOLO", raising=False)
+    for args in (["-y"], ["--yolo"], ["--approval-mode", "plan"], ["--approval-mode=auto-edit"]):
+        assert r.with_yolo(list(args)) == list(args)
+
+
+def test_with_yolo_can_be_disabled(monkeypatch):
+    monkeypatch.setenv("QWEN_ROT_YOLO", "0")
+    assert r.with_yolo(["-p", "hi"]) == ["-p", "hi"]
 
 
 def test_rotate_to_specific_model(qhome):

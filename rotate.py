@@ -343,6 +343,14 @@ def rotate_to(settings: dict, models: list[str], state: dict, nxt: str) -> dict:
     return settings
 
 
+def token_limited(model: str) -> bool:
+    """Only DashScope free quota is counted in tokens. OpenRouter free models are
+    limited per request, and a resumed session re-sends its whole history, so a
+    token threshold there just restarts qwen every few minutes. Their failover
+    is done by failover_proxy.py on API errors instead."""
+    return "/" not in model
+
+
 def maybe_rotate(models: list[str], threshold: int, dry: bool) -> dict:
     settings = load_json(SETTINGS, {})
     if not settings:
@@ -364,7 +372,8 @@ def maybe_rotate(models: list[str], threshold: int, dry: bool) -> dict:
         "rotated": False,
         "next": models[(state["index"] + 1) % len(models)],
     }
-    if used >= threshold:
+    info["token_limited"] = token_limited(model)
+    if used >= threshold and info["token_limited"]:
         nxt = info["next"]
         info["rotated"] = True
         info["from"] = model
@@ -514,22 +523,68 @@ def kill_tree(pid: int, sig: int) -> None:
         pass
 
 
+def descendants(pid: int) -> list[int]:
+    out: list[int] = []
+    try:
+        kids = subprocess.check_output(["ps", "-o", "pid=", "--ppid", str(pid)], text=True, stderr=subprocess.DEVNULL)
+    except (subprocess.SubprocessError, FileNotFoundError, OSError):
+        return out
+    for tok in kids.split():
+        try:
+            k = int(tok)
+        except ValueError:
+            continue
+        out.append(k)
+        out.extend(descendants(k))
+    return out
+
+
+def pid_alive(pid: int) -> bool:
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8") as f:
+            state = f.read().rsplit(")", 1)[1].split()[0]
+        return state not in ("Z", "X")
+    except (FileNotFoundError, ProcessLookupError, IndexError, OSError):
+        return False
+
+
 def stop_proc(proc: subprocess.Popen, timeout: float = 8.0) -> None:
-    if proc.poll() is not None:
-        return
-    kill_tree(proc.pid, signal.SIGINT)
-    t0 = time.time()
-    while time.time() - t0 < timeout:
-        if proc.poll() is not None:
-            return
-        time.sleep(0.2)
-    kill_tree(proc.pid, signal.SIGTERM)
-    t0 = time.time()
-    while time.time() - t0 < 3:
-        if proc.poll() is not None:
-            return
-        time.sleep(0.2)
-    kill_tree(proc.pid, signal.SIGKILL)
+    """Terminate qwen and every process it spawned (cli-entry.js -> cli.js).
+
+    Qwen ignores the first Ctrl-C and its child outlives the parent, so we snapshot
+    the tree before signalling, use SIGTERM, wait for ALL pids, then SIGKILL."""
+    pids = [proc.pid, *descendants(proc.pid)]
+    for sig, wait in ((signal.SIGTERM, timeout), (signal.SIGKILL, 3.0)):
+        for p in list(pids):
+            if pid_alive(p):
+                pids.extend(x for x in descendants(p) if x not in pids)
+        for p in pids:
+            if pid_alive(p):
+                try:
+                    os.kill(p, sig)
+                except ProcessLookupError:
+                    pass
+        t0 = time.time()
+        while time.time() - t0 < wait:
+            proc.poll()
+            if not any(pid_alive(p) for p in pids):
+                break
+            time.sleep(0.1)
+        proc.poll()
+        if not any(pid_alive(p) for p in pids):
+            break
+    left = [p for p in pids if pid_alive(p)]
+    if left:
+        rotlog.log("rotator", f"WARN processes survived stop: {left}")
+
+
+def with_yolo(args: list[str]) -> list[str]:
+    """Start qwen in YOLO mode unless the user chose an approval mode or QWEN_ROT_YOLO=0."""
+    if os.environ.get("QWEN_ROT_YOLO", "1") == "0":
+        return args
+    if any(a in ("-y", "--yolo") or str(a).startswith("--approval-mode") for a in args):
+        return args
+    return ["--yolo", *args]
 
 
 def cmd_wrap(models: list[str], threshold: int, argv: list[str]) -> int:
@@ -555,6 +610,7 @@ def cmd_wrap(models: list[str], threshold: int, argv: list[str]) -> int:
             info = maybe_rotate(models, threshold, dry=False)
             model = info.get("model") or current_model(load_json(SETTINGS, {}))
             args = strip_session_args(list(argv))
+            args = with_yolo(args)
             sid = latest_session(os.getcwd())
             user_resume = any(
                 a in ("--resume", "-r") or str(a).startswith("--resume=")

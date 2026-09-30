@@ -140,7 +140,9 @@ class H(BaseHTTPRequestHandler):
         first = payload["model"]
         last_code, last_body = 502, b'{"error":{"message":"no model answered"}}'
         tried = 0
-        for model in candidates(first):
+        cands = candidates(first)
+        skipped = sum(1 for m in cands if cooldown.get(m, 0) > time.time())
+        for model in cands:
             tried += 1
             payload["model"] = model
             body = json.dumps(payload).encode()
@@ -167,7 +169,7 @@ class H(BaseHTTPRequestHandler):
             with resp:
                 cooldown.pop(model, None)
                 if model != first:
-                    log(f"OK {model} (after {tried - 1} failed, asked {first})")
+                    log(f"OK {model} (asked {first}, failed now: {tried - 1}, on cooldown: {skipped})")
                     threading.Thread(target=switch_to, args=(model,), daemon=True).start()
                 try:
                     self._stream(resp)

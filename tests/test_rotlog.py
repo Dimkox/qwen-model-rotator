@@ -84,12 +84,11 @@ def test_concurrent_rotation_keeps_cap(isolated_log):
     assert all(p.stat().st_size <= 3000 + 200 for p in files)
 
 
-def test_rotator_logs_rotation(qhome, monkeypatch, isolated_log):
-    models = r.load_models(r.DEFAULT_MODELS, False)
-    r.atomic_write(r.SETTINGS, r.apply_model(json.loads(r.SETTINGS.read_text()), "vendor/a:free"))
+def test_rotator_logs_rotation(ds_models, qhome, monkeypatch, isolated_log):
+    r.atomic_write(r.SETTINGS, r.apply_model(json.loads(r.SETTINGS.read_text()), "qwen-a"))
     monkeypatch.setattr(r, "measure", lambda model, since: 500)
-    r.maybe_rotate(models, 100, dry=False)
-    assert rotlog.read("rotator")[-1].endswith("[rotator] ROTATE vendor/a:free -> vendor/b:free (500/100 tok)")
+    r.maybe_rotate(ds_models, 100, dry=False)
+    assert rotlog.read("rotator")[-1].endswith("[rotator] ROTATE qwen-a -> qwen-b (500/100 tok)")
     assert rotlog.read("proxy") == []
 
 
