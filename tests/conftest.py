@@ -8,6 +8,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import rotate as r  # noqa: E402
+import rotlog  # noqa: E402
 
 DS_URL = "https://dashscope.example/compatible-mode/v1"
 OR_URL = "http://127.0.0.1:18790/v1"
@@ -36,3 +37,11 @@ def qhome(tmp_path, monkeypatch):
     monkeypatch.delenv("QWEN_RUNTIME_DIR", raising=False)
     r.set_paths(home)
     return home
+
+
+@pytest.fixture(autouse=True)
+def isolated_log(tmp_path, monkeypatch):
+    """Never touch the real rotator.log from tests."""
+    log = tmp_path / "logs" / "rotator.log"
+    monkeypatch.setattr(rotlog, "LOG", log)
+    return log

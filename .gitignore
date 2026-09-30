@@ -1,7 +1,7 @@
 __pycache__/
 .pytest_cache/
 *.bak-*
-failover.log
+rotator.log*
 providers.json
 rotator-state.json
 *.tmp

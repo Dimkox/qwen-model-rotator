@@ -14,6 +14,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+import rotlog
+
 def default_qwen_home() -> Path:
     for key in ("QWEN_HOME", "QWEN_DATA_DIR"):
         val = os.environ.get(key)
@@ -370,6 +372,7 @@ def maybe_rotate(models: list[str], threshold: int, dry: bool) -> dict:
         if not dry:
             rotate_to(settings, models, state, nxt)
         print(f"ROTATE {model} -> {nxt} ({used}/{threshold})", file=sys.stderr)
+        rotlog.log("rotator", f"ROTATE {model} -> {nxt} ({used}/{threshold} tok){' (dry)' if dry else ''}")
     else:
         if not dry:
             atomic_write(STATE, state)
@@ -562,6 +565,7 @@ def cmd_wrap(models: list[str], threshold: int, argv: list[str]) -> int:
             if model:
                 args = ["--model", model, *args]
             print(f"RUN qwen model={model} session={sid or 'new'}", file=sys.stderr)
+            rotlog.log("rotator", f"RUN qwen model={model} session={sid or 'new'} cwd={os.getcwd()}")
             proc = subprocess.Popen(
                 [qwen, *args],
                 stdin=sys.stdin,
@@ -578,6 +582,7 @@ def cmd_wrap(models: list[str], threshold: int, argv: list[str]) -> int:
                     bumped = True
                     restart_flag().unlink(missing_ok=True)
                     print("LIMIT hit — restart session on next model", file=sys.stderr)
+                    rotlog.log("rotator", "LIMIT hit, restarting session on next model")
                     stop_proc(proc)
                     break
             code = proc.returncode if proc.returncode is not None else 0
@@ -710,6 +715,9 @@ def main() -> int:
     nxt.add_argument("--force", action="store_true")
     sub.add_parser("hook")
     sub.add_parser("install-hooks")
+    lg = sub.add_parser("log", help="show shared log lines")
+    lg.add_argument("--source", choices=rotlog.SOURCES, help="only this source")
+    lg.add_argument("-n", type=int, default=50, help="last N lines (0 = all)")
     args = p.parse_args()
 
     set_paths(Path(os.path.expanduser(args.dir)))
@@ -735,9 +743,14 @@ def main() -> int:
         nxt_name = models[(state["index"] + 1) % len(models)]
         rotate_to(settings, models, state, nxt_name)
         print(f"ROTATE -> {nxt_name}", file=sys.stderr)
+        rotlog.log("rotator", f"NEXT (manual) {state.get('prev')} -> {nxt_name}")
         return 0
     if args.cmd == "hook":
         return cmd_hook(models, args.threshold)
+    if args.cmd == "log":
+        for line in rotlog.read(args.source, args.n or None):
+            print(line)
+        return 0
     if args.cmd == "install-hooks":
         return cmd_install_hooks()
     return 1

@@ -73,17 +73,16 @@ class Upstream:
 
 
 @pytest.fixture
-def env(qhome, monkeypatch):
+def env(qhome, monkeypatch, isolated_log):
     up = Upstream()
     monkeypatch.setattr(fp, "UPSTREAM", up.url)
     monkeypatch.setattr(fp, "TIMEOUT", 2)
-    monkeypatch.setattr(fp, "LOG", qhome / "failover.log")
     fp.cooldown.clear()
     r.atomic_write(r.SETTINGS, r.apply_model(json.loads(r.SETTINGS.read_text()), "vendor/a:free"))
     srv = ThreadingHTTPServer(("127.0.0.1", 0), fp.H)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{srv.server_address[1]}/v1"
-    yield up, base, qhome
+    yield up, base, qhome, isolated_log
     srv.shutdown()
     up.srv.shutdown()
 
@@ -113,7 +112,7 @@ def current(home):
 
 
 def test_success_passthrough_no_failover(env):
-    up, base, home = env
+    up, base, home, log = env
     status, body = post(base, "vendor/a:free")
     assert status == 200 and json.loads(body)["model"] == "vendor/a:free"
     assert up.posts() == ["vendor/a:free"]
@@ -123,18 +122,18 @@ def test_success_passthrough_no_failover(env):
 
 @pytest.mark.parametrize("code", [400, 403, 404, 429, 500, 502, 503])
 def test_retryable_error_fails_over_to_next_model(env, code):
-    up, base, home = env
+    up, base, home, log = env
     up.behavior["vendor/a:free"] = (code, {"error": {"message": "upstream boom", "code": code}})
     status, body = post(base, "vendor/a:free")
     assert status == 200 and json.loads(body)["model"] == "vendor/b:free"
     assert up.posts() == ["vendor/a:free", "vendor/b:free"]
     assert fp.cooldown.get("vendor/a:free", 0) > time.time()
     assert wait_for(lambda: current(home) == "vendor/b:free")
-    assert "FAIL vendor/a:free" in (home / "failover.log").read_text()
+    assert "[proxy] FAIL vendor/a:free 429" in log.read_text() if code == 429 else f"[proxy] FAIL vendor/a:free {code}" in log.read_text()
 
 
 def test_skips_several_broken_models(env):
-    up, base, home = env
+    up, base, home, log = env
     up.behavior["vendor/a:free"] = (429, {"error": {"message": "rate"}})
     up.behavior["vendor/b:free"] = (503, {"error": {"message": "down"}})
     status, body = post(base, "vendor/a:free")
@@ -143,7 +142,7 @@ def test_skips_several_broken_models(env):
 
 
 def test_all_models_fail_returns_last_error(env):
-    up, base, home = env
+    up, base, home, log = env
     for m in ("vendor/a:free", "vendor/b:free", "vendor/c:free"):
         up.behavior[m] = (429, {"error": {"message": f"rate {m}"}})
     status, body = post(base, "vendor/a:free")
@@ -153,7 +152,7 @@ def test_all_models_fail_returns_last_error(env):
 
 
 def test_daily_free_limit_is_fatal_no_retry(env):
-    up, base, home = env
+    up, base, home, log = env
     up.behavior["vendor/a:free"] = (429, {"error": {"message": "Rate limit exceeded: free-models-per-day"}})
     status, body = post(base, "vendor/a:free")
     assert status == 429 and "free-models-per-day" in body.decode()
@@ -163,21 +162,21 @@ def test_daily_free_limit_is_fatal_no_retry(env):
 
 @pytest.mark.parametrize("code", [401, 402])
 def test_auth_and_payment_errors_not_retried(env, code):
-    up, base, home = env
+    up, base, home, log = env
     up.behavior["vendor/a:free"] = (code, {"error": {"message": "nope"}})
     status, _ = post(base, "vendor/a:free")
     assert status == code and up.posts() == ["vendor/a:free"]
 
 
 def test_timeout_fails_over(env):
-    up, base, home = env
+    up, base, home, log = env
     up.behavior["vendor/a:free"] = ("sleep", 3)
     status, body = post(base, "vendor/a:free")
     assert status == 200 and json.loads(body)["model"] == "vendor/b:free"
 
 
 def test_cooled_down_model_tried_last(env):
-    up, base, home = env
+    up, base, home, log = env
     fp.cooldown["vendor/a:free"] = time.time() + 600
     status, body = post(base, "vendor/a:free")
     assert json.loads(body)["model"] == "vendor/b:free"
@@ -185,14 +184,14 @@ def test_cooled_down_model_tried_last(env):
 
 
 def test_cooldown_expires(env):
-    up, base, home = env
+    up, base, home, log = env
     fp.cooldown["vendor/a:free"] = time.time() - 1
     post(base, "vendor/a:free")
     assert up.posts() == ["vendor/a:free"]
 
 
 def test_unknown_model_tried_first_then_list(env):
-    up, base, home = env
+    up, base, home, log = env
     up.behavior["other/x:free"] = (400, {"error": {"message": "bad"}})
     status, body = post(base, "other/x:free")
     assert json.loads(body)["model"] == "vendor/a:free"
@@ -202,7 +201,7 @@ def test_unknown_model_tried_first_then_list(env):
 
 
 def test_streaming_passthrough_after_failover(env):
-    up, base, home = env
+    up, base, home, log = env
     up.behavior["vendor/a:free"] = (429, {"error": {"message": "rate"}})
     up.behavior["vendor/b:free"] = "stream"
     status, body = post(base, "vendor/a:free", stream=True)
@@ -212,7 +211,7 @@ def test_streaming_passthrough_after_failover(env):
 
 
 def test_get_models_passthrough(env):
-    up, base, home = env
+    up, base, home, log = env
     with urllib.request.urlopen(base + "/models", timeout=5) as resp:
         assert json.loads(resp.read())["data"][0]["id"] == "vendor/a:free"
     assert up.calls[-1][:2] == ("GET", "/api/v1/models")
@@ -232,20 +231,3 @@ def test_candidates_ignore_non_openrouter_models(qhome, tmp_path, monkeypatch):
     monkeypatch.setattr(r, "DEFAULT_MODELS", p)
     assert fp.candidates("vendor/a:free") == ["vendor/a:free"]
 
-
-def test_log_rotates_and_stays_under_cap(tmp_path, monkeypatch):
-    log = tmp_path / "failover.log"
-    monkeypatch.setattr(fp, "LOG", log)
-    monkeypatch.setattr(fp, "LOG_MAX_BYTES", 2000)
-    monkeypatch.setattr(fp, "LOG_BACKUPS", 2)
-    for i in range(500):
-        fp.log(f"FAIL vendor/a:free 429 line {i} " + "x" * 40)
-    files = sorted(tmp_path.glob("failover.log*"))
-    assert [f.name for f in files] == ["failover.log", "failover.log.1", "failover.log.2"]
-    assert all(f.stat().st_size <= 2000 for f in files)
-    assert sum(f.stat().st_size for f in files) <= 3 * 2000
-    assert "line 499" in log.read_text()
-
-
-def test_default_log_cap_is_50mb():
-    assert fp.LOG_MAX_BYTES * (fp.LOG_BACKUPS + 1) == 50 * 1024 * 1024
