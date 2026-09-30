@@ -1,0 +1,14 @@
+[Unit]
+Description=Qwen rotator OpenRouter failover proxy
+After=network-online.target
+
+[Service]
+Environment=HTTPS_PROXY=http://127.0.0.1:11080
+Environment=HTTP_PROXY=http://127.0.0.1:11080
+Environment=NO_PROXY=127.0.0.1,localhost
+ExecStart=/usr/bin/python3 /home/pall/.qwen/rotator/failover_proxy.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

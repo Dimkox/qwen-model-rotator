@@ -1,0 +1,10 @@
+{
+  "dashscope": {
+    "baseUrl": "https://<your-workspace>.maas.aliyuncs.com/compatible-mode/v1",
+    "envKey": "DASHSCOPE_API_KEY"
+  },
+  "openrouter": {
+    "baseUrl": "http://127.0.0.1:18790/v1",
+    "envKey": "OPENROUTER_API_KEY"
+  }
+}

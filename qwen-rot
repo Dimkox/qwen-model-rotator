@@ -1,0 +1,4 @@
+#!/bin/sh
+# Drop-in wrapper: rotate then run qwen.
+DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+exec python3 "$DIR/rotate.py" --dir "${QWEN_DATA_DIR:-$HOME/.qwen}" wrap -- "$@"

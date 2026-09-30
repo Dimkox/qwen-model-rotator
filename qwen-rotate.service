@@ -1,0 +1,6 @@
+[Unit]
+Description=Qwen CLI model rotator check
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /home/pall/.qwen/rotator/rotate.py --dir /home/pall/.qwen check

@@ -1,0 +1,14 @@
+# OpenRouter free models, tested 2026-09-30 (Alibaba list: models-dashscope.txt)
+nvidia/nemotron-3-ultra-550b-a55b:free
+nvidia/nemotron-3-super-120b-a12b:free
+poolside/laguna-s-2.1:free
+cohere/north-mini-code:free
+dots-studio/dots-3-note-preview:free
+inclusionai/ling-3.0-flash-sante:free
+nvidia/nemotron-3.5-lightning:free
+nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free
+poolside/laguna-xs-2.1:free
+liquid/lfm-2.5-2.6b:free
+openrouter/free
+# broken on test: stealth/space-bunny-alpha (JSON error), qwen/qwen3.8-27b:free (400),
+# thinkingmachines/inkling(-small):free (403 agentic harness only), google/gemma-4-*:free (timeout)
