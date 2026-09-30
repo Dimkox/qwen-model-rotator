@@ -9,6 +9,7 @@ to the model that worked.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sys
 import threading
@@ -16,6 +17,7 @@ import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -29,16 +31,39 @@ RETRY_CODES = {400, 403, 404, 408, 409, 413, 422, 429, 500, 502, 503, 504, 520, 
 FATAL_MARKERS = ("free-models-per-day", "insufficient credits", "Invalid API key", "No auth credentials")
 LOG = Path(os.environ.get("QWEN_ROT_PROXY_LOG", str(Path.home() / ".qwen" / "rotator" / "failover.log")))
 
+# failover.log rotates: 10 MB x (1 + 4 backups) = 50 MB max
+LOG_MAX_BYTES = int(os.environ.get("QWEN_ROT_LOG_MAX_BYTES", str(10 * 1024 * 1024)))
+LOG_BACKUPS = int(os.environ.get("QWEN_ROT_LOG_BACKUPS", "4"))
+
 lock = threading.Lock()
 cooldown: dict[str, float] = {}
+_logger: logging.Logger | None = None
+_logger_key: tuple | None = None
+
+
+def _get_logger() -> logging.Logger:
+    global _logger, _logger_key
+    key = (str(LOG), LOG_MAX_BYTES, LOG_BACKUPS)
+    if _logger is None or _logger_key != key:
+        lg = logging.getLogger("qwen-rot-proxy")
+        for h in list(lg.handlers):
+            lg.removeHandler(h)
+            h.close()
+        Path(LOG).parent.mkdir(parents=True, exist_ok=True)
+        h = RotatingFileHandler(LOG, maxBytes=LOG_MAX_BYTES, backupCount=LOG_BACKUPS, encoding="utf-8")
+        h.setFormatter(logging.Formatter("%(asctime)s %(message)s", "%Y-%m-%d %H:%M:%S"))
+        lg.addHandler(h)
+        lg.setLevel(logging.INFO)
+        lg.propagate = False
+        _logger, _logger_key = lg, key
+    return _logger
 
 
 def log(msg: str) -> None:
-    line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}"
-    print(line, file=sys.stderr, flush=True)
+    if sys.stderr.isatty():  # under systemd nothing goes to the journal
+        print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}", file=sys.stderr, flush=True)
     try:
-        with LOG.open("a", encoding="utf-8") as f:
-            f.write(line + "\n")
+        _get_logger().info(msg)
     except OSError:
         pass
 

@@ -231,3 +231,21 @@ def test_candidates_ignore_non_openrouter_models(qhome, tmp_path, monkeypatch):
     p.write_text("qwen3.7-plus\nvendor/a:free\n")
     monkeypatch.setattr(r, "DEFAULT_MODELS", p)
     assert fp.candidates("vendor/a:free") == ["vendor/a:free"]
+
+
+def test_log_rotates_and_stays_under_cap(tmp_path, monkeypatch):
+    log = tmp_path / "failover.log"
+    monkeypatch.setattr(fp, "LOG", log)
+    monkeypatch.setattr(fp, "LOG_MAX_BYTES", 2000)
+    monkeypatch.setattr(fp, "LOG_BACKUPS", 2)
+    for i in range(500):
+        fp.log(f"FAIL vendor/a:free 429 line {i} " + "x" * 40)
+    files = sorted(tmp_path.glob("failover.log*"))
+    assert [f.name for f in files] == ["failover.log", "failover.log.1", "failover.log.2"]
+    assert all(f.stat().st_size <= 2000 for f in files)
+    assert sum(f.stat().st_size for f in files) <= 3 * 2000
+    assert "line 499" in log.read_text()
+
+
+def test_default_log_cap_is_50mb():
+    assert fp.LOG_MAX_BYTES * (fp.LOG_BACKUPS + 1) == 50 * 1024 * 1024
