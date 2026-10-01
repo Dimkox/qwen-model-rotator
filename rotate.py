@@ -205,38 +205,120 @@ def event_id(obj: dict) -> str | None:
     return None
 
 
+# Incremental measuring: chat logs only grow, so each file is parsed once and
+# afterwards only the bytes appended since the last call are read. The cache is
+# keyed by (model, since) and reset when a file shrinks or is replaced.
+_MEASURE_CACHE: dict = {"chats": {"key": None, "files": {}}, "usage": {"key": None, "file": {}}}
+
+
+def reset_measure_cache() -> None:
+    _MEASURE_CACHE["chats"] = {"key": None, "files": {}}
+    _MEASURE_CACHE["usage"] = {"key": None, "file": {}}
+
+
+def _new_lines(path: Path, entry: dict) -> list[str]:
+    """Complete lines appended to path since the last call (entry keeps offset/inode)."""
+    try:
+        st = path.stat()
+    except OSError:
+        return []
+    if entry.get("ino") != st.st_ino or st.st_size < entry.get("off", 0):
+        entry.clear()
+        entry.update({"ino": st.st_ino, "off": 0, "nline": 0, "data": {}})
+    off = entry["off"]
+    if st.st_size == off:
+        return []
+    try:
+        with path.open("rb") as f:
+            f.seek(off)
+            raw = f.read(st.st_size - off)
+    except OSError:
+        return []
+    cut = raw.rfind(b"\n")
+    if cut < 0:
+        return []  # partial last line: wait until it is complete
+    entry["off"] = off + cut + 1
+    return raw[:cut].decode("utf-8", "ignore").split("\n")
+
+
 def collect_from_usage_record(since_ts: float | None, model: str) -> tuple[int, set[str]]:
     """usage_record.jsonl: one summary per session run. Keep the largest per session."""
-    per_session: dict[str, int] = {}
+    cache = _MEASURE_CACHE["usage"]
+    key = (model, since_ts, str(USAGE))
+    if cache["key"] != key:
+        cache["key"], cache["file"] = key, {}
     if not USAGE.is_file():
         return 0, set()
-    with USAGE.open(encoding="utf-8", errors="ignore") as f:
-        for n_line, line in enumerate(f):
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                rec = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            ts = parse_ts(rec.get("timestamp") or rec.get("endTime") or rec.get("startTime"))
-            start = parse_ts(rec.get("startTime")) or ts
-            if since_ts and ts and ts < since_ts:
-                continue
-            metrics = rec.get("metrics") or rec.get("stats") or rec
-            models = (metrics.get("models") if isinstance(metrics, dict) else None) or {}
-            if model not in models or not isinstance(models[model], dict):
-                continue
-            tok = models[model].get("tokens")
-            n = tokens_from_usage(tok if isinstance(tok, dict) else models[model])
-            if not n:
-                continue
-            if since_ts and start and start < since_ts:
-                continue  # run began before the switch; chats give the exact share
-            sid = str(rec.get("sessionId") or rec.get("session_id") or f"line{n_line}")
-            key = f"{sid}:{rec.get('startTime')}"
-            per_session[key] = max(per_session.get(key, 0), n)
+    entry = cache["file"]
+    lines = _new_lines(USAGE, entry)
+    per_session: dict[str, int] = entry["data"] if "data" in entry else {}
+    for line in lines:
+        n_line = entry["nline"]
+        entry["nline"] += 1
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        ts = parse_ts(rec.get("timestamp") or rec.get("endTime") or rec.get("startTime"))
+        start = parse_ts(rec.get("startTime")) or ts
+        if since_ts and ts and ts < since_ts:
+            continue
+        metrics = rec.get("metrics") or rec.get("stats") or rec
+        models = (metrics.get("models") if isinstance(metrics, dict) else None) or {}
+        if model not in models or not isinstance(models[model], dict):
+            continue
+        tok = models[model].get("tokens")
+        n = tokens_from_usage(tok if isinstance(tok, dict) else models[model])
+        if not n:
+            continue
+        if since_ts and start and start < since_ts:
+            continue  # run began before the switch; chats give the exact share
+        sid = str(rec.get("sessionId") or rec.get("session_id") or f"line{n_line}")
+        k = f"{sid}:{rec.get('startTime')}"
+        per_session[k] = max(per_session.get(k, 0), n)
     return sum(per_session.values()), set()
+
+
+def _chat_line(line: str, path: Path, since_ts: float | None, model: str, tele: dict, assist: dict) -> None:
+    line = line.strip()
+    if not line or model not in line:
+        return
+    try:
+        rec = json.loads(line)
+    except json.JSONDecodeError:
+        return
+    if not isinstance(rec, dict):
+        return
+    sid = str(rec.get("sessionId") or path)
+    ev = (rec.get("systemPayload") or {}).get("uiEvent") if isinstance(rec.get("systemPayload"), dict) else None
+    if isinstance(ev, dict):
+        if ev.get("event.name") != "qwen-code.api_response" or ev.get("model") != model:
+            return
+        ts = parse_ts(ev.get("event.timestamp") or rec.get("timestamp"))
+        if since_ts and ts and ts < since_ts:
+            return
+        n = tokens_from_usage(ev)
+        rid = str(ev.get("response_id") or rec.get("uuid") or f"{path}:{ts}:{n}")
+        if n:
+            tele.setdefault(sid, {})[rid] = n
+        return
+    if event_model(rec) != model:
+        return
+    um = rec.get("usageMetadata") or rec.get("usage")
+    if not isinstance(um, dict):
+        return
+    ts = parse_ts(rec.get("timestamp"))
+    if since_ts and ts and ts < since_ts:
+        return
+    n = tokens_from_usage(um)
+    uid = str(rec.get("uuid") or f"{path}:{ts}:{n}")
+    if n:
+        assist.setdefault(sid, {})[uid] = n
 
 
 def collect_from_chats(since_ts: float | None, model: str, seen: set[str]) -> int:
@@ -245,58 +327,34 @@ def collect_from_chats(since_ts: float | None, model: str, seen: set[str]) -> in
     qwen-code logs every response twice: an api_response ui_telemetry event and
     the assistant message's usageMetadata. Telemetry (keyed by response_id) is
     preferred; assistant usageMetadata is used only for sessions without telemetry.
+    Only bytes appended since the previous call are parsed (see _MEASURE_CACHE).
     """
     roots = []
     for base in (QWEN_DIR, RUNTIME_DIR):
         p = base / "projects"
         if p.is_dir() and p not in roots:
             roots.append(p)
+    cache = _MEASURE_CACHE["chats"]
+    key = (model, since_ts, tuple(str(x) for x in roots))
+    if cache["key"] != key:
+        cache["key"], cache["files"] = key, {}
     files = []
     for root in roots:
         files.extend(root.glob("**/chats/*.jsonl"))
     tele: dict[str, dict[str, int]] = {}
     assist: dict[str, dict[str, int]] = {}
     for path in files:
-        try:
-            fh = path.open(encoding="utf-8", errors="ignore")
-        except OSError:
+        entry = cache["files"].setdefault(str(path), {})
+        lines = _new_lines(path, entry)
+        if "data" not in entry:
             continue
-        with fh:
-            for line in fh:
-                line = line.strip()
-                if not line or model not in line:
-                    continue
-                try:
-                    rec = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(rec, dict):
-                    continue
-                sid = str(rec.get("sessionId") or path)
-                ev = (rec.get("systemPayload") or {}).get("uiEvent") if isinstance(rec.get("systemPayload"), dict) else None
-                if isinstance(ev, dict):
-                    if ev.get("event.name") != "qwen-code.api_response" or ev.get("model") != model:
-                        continue
-                    ts = parse_ts(ev.get("event.timestamp") or rec.get("timestamp"))
-                    if since_ts and ts and ts < since_ts:
-                        continue
-                    n = tokens_from_usage(ev)
-                    rid = str(ev.get("response_id") or rec.get("uuid") or f"{path}:{ts}:{n}")
-                    if n:
-                        tele.setdefault(sid, {})[rid] = n
-                    continue
-                if event_model(rec) != model:
-                    continue
-                um = rec.get("usageMetadata") or rec.get("usage")
-                if not isinstance(um, dict):
-                    continue
-                ts = parse_ts(rec.get("timestamp"))
-                if since_ts and ts and ts < since_ts:
-                    continue
-                n = tokens_from_usage(um)
-                uid = str(rec.get("uuid") or f"{path}:{ts}:{n}")
-                if n:
-                    assist.setdefault(sid, {})[uid] = n
+        data = entry["data"]
+        ftele, fassist = data.setdefault("tele", {}), data.setdefault("assist", {})
+        for line in lines:
+            _chat_line(line, path, since_ts, model, ftele, fassist)
+        for src, dst in ((ftele, tele), (fassist, assist)):
+            for sid, recs in src.items():
+                dst.setdefault(sid, {}).update(recs)
     total = 0
     for sid in set(tele) | set(assist):
         src = tele.get(sid) or assist.get(sid) or {}
@@ -316,6 +374,10 @@ def load_state(models: list[str], settings: dict) -> dict:
     cur = current_model(settings)
     if cur in models:
         idx = models.index(cur)
+    elif "/" in cur and any("/" in m for m in models):
+        # an OpenRouter model removed from models.txt: start again from the best one
+        idx = next(i for i, m in enumerate(models) if "/" in m)
+        cur = models[idx]
     else:
         idx = int(state.get("index") or 0) % len(models)
         cur = models[idx]
@@ -362,7 +424,8 @@ def maybe_rotate(models: list[str], threshold: int, dry: bool) -> dict:
         settings = apply_model(settings, model)
         if not dry:
             atomic_write(SETTINGS, settings)
-    used = measure(model, state.get("switched_at"))
+    # OpenRouter models are not token-limited: skip the (expensive) log parsing
+    used = measure(model, state.get("switched_at")) if token_limited(model) else 0
     state["last_tokens"] = used
     state["checked_at"] = now_iso()
     info = {
@@ -503,40 +566,41 @@ def strip_session_args(argv: list[str]) -> list[str]:
     return out
 
 
-def kill_tree(pid: int, sig: int) -> None:
-    try:
-        kids = subprocess.check_output(
-            ["ps", "-o", "pid=", "--ppid", str(pid)],
-            text=True,
-            stderr=subprocess.DEVNULL,
-        )
-    except (subprocess.SubprocessError, FileNotFoundError, OSError):
-        kids = ""
-    for line in kids.split():
+def _ppid_map() -> dict[int, int]:
+    """pid -> ppid for all processes, read once from /proc (no `ps` spawns)."""
+    out: dict[int, int] = {}
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
         try:
-            kill_tree(int(line.strip()), sig)
-        except ValueError:
-            pass
-    try:
-        os.kill(pid, sig)
-    except ProcessLookupError:
-        pass
+            with open(f"/proc/{d}/stat", encoding="utf-8", errors="replace") as f:
+                out[int(d)] = int(f.read().rsplit(")", 1)[1].split()[1])
+        except (OSError, IndexError, ValueError):
+            continue
+    return out
 
 
 def descendants(pid: int) -> list[int]:
+    kids: dict[int, list[int]] = {}
+    for p, pp in _ppid_map().items():
+        kids.setdefault(pp, []).append(p)
     out: list[int] = []
-    try:
-        kids = subprocess.check_output(["ps", "-o", "pid=", "--ppid", str(pid)], text=True, stderr=subprocess.DEVNULL)
-    except (subprocess.SubprocessError, FileNotFoundError, OSError):
-        return out
-    for tok in kids.split():
-        try:
-            k = int(tok)
-        except ValueError:
+    todo = list(kids.get(pid, []))
+    while todo:
+        k = todo.pop(0)
+        if k in out:
             continue
         out.append(k)
-        out.extend(descendants(k))
+        todo.extend(kids.get(k, []))
     return out
+
+
+def kill_tree(pid: int, sig: int) -> None:
+    for p in [*reversed(descendants(pid)), pid]:
+        try:
+            os.kill(p, sig)
+        except ProcessLookupError:
+            pass
 
 
 def pid_alive(pid: int) -> bool:
@@ -578,6 +642,116 @@ def stop_proc(proc: subprocess.Popen, timeout: float = 8.0) -> None:
         rotlog.log("rotator", f"WARN processes survived stop: {left}")
 
 
+# Every process started by the wrapper carries MARKER=<wrapper pid> and
+# MARKER_START=<wrapper start time> in its environment (inherited by cli.js and
+# anything qwen runs). That finds the whole tree even after it was reparented
+# to init, and tells orphans of a dead wrapper from processes of a live one.
+MARKER = os.environ.get("QWEN_ROT_MARKER", "QWEN_ROT_WRAPPER_PID")
+
+
+def proc_start(pid: int) -> str | None:
+    """Kernel start time of pid (field 22 of /proc/pid/stat); pid + start is unique."""
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as f:
+            return f.read().rsplit(")", 1)[1].split()[19]
+    except (OSError, IndexError):
+        return None
+
+
+def proc_marker(pid: int) -> tuple[int, str | None] | None:
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as f:
+            env = f.read().split(b"\0")
+    except OSError:
+        return None
+    want, want_start = f"{MARKER}=".encode(), f"{MARKER}_START=".encode()
+    wpid = wstart = None
+    for item in env:
+        if item.startswith(want):
+            try:
+                wpid = int(item[len(want):])
+            except ValueError:
+                return None
+        elif item.startswith(want_start):
+            wstart = item[len(want_start):].decode("ascii", "replace")
+    return (wpid, wstart) if wpid else None
+
+
+def marked_procs() -> list[tuple[int, int, str | None]]:
+    """(pid, wrapper_pid, wrapper_start) for live processes of this user carrying MARKER."""
+    me, uid = os.getpid(), os.getuid()
+    out = []
+    for d in os.listdir("/proc"):
+        if not d.isdigit() or int(d) == me:
+            continue
+        try:
+            if os.stat(f"/proc/{d}").st_uid != uid:
+                continue
+        except OSError:
+            continue
+        m = proc_marker(int(d))
+        if m and pid_alive(int(d)):
+            out.append((int(d), m[0], m[1]))
+    return out
+
+
+def wrapper_alive(wpid: int, wstart: str | None) -> bool:
+    if not pid_alive(wpid):
+        return False
+    return wstart is None or proc_start(wpid) == wstart
+
+
+def _ancestors(pid: int) -> set[int]:
+    pp, out = _ppid_map(), set()
+    while pid in pp and pid not in out and pid > 1:
+        out.add(pid)
+        pid = pp[pid]
+    return out
+
+
+def terminate(pids: list[int], timeout: float = 3.0) -> list[int]:
+    """SIGTERM, wait, then SIGKILL. Returns pids that survived both."""
+    for sig, wait in ((signal.SIGTERM, timeout), (signal.SIGKILL, 2.0)):
+        for p in pids:
+            if pid_alive(p):
+                try:
+                    os.kill(p, sig)
+                except (ProcessLookupError, PermissionError):
+                    pass
+        t0 = time.time()
+        while time.time() - t0 < wait and any(pid_alive(p) for p in pids):
+            time.sleep(0.05)
+        if not any(pid_alive(p) for p in pids):
+            return []
+    return [p for p in pids if pid_alive(p)]
+
+
+def clean_orphans() -> list[int]:
+    """Kill leftovers of wrappers that died (SIGKILL, crash): processes of this
+    user whose MARKER points to a wrapper that is no longer alive."""
+    mine = _ancestors(os.getpid())
+    victims: dict[int, list[int]] = {}
+    for pid, wpid, wstart in marked_procs():
+        if pid in mine or wrapper_alive(wpid, wstart):
+            continue
+        victims.setdefault(wpid, []).append(pid)
+    for wpid, pids in victims.items():
+        left = terminate(pids)
+        rotlog.log("rotator", f"CLEAN orphans of dead wrapper {wpid}: killed {sorted(set(pids) - set(left))}"
+                              + (f" survived {left}" if left else ""))
+    return sorted(p for ps in victims.values() for p in ps)
+
+
+def kill_marked(wpid: int, wstart: str | None) -> list[int]:
+    """Kill everything this wrapper started that is still running (incl. reparented)."""
+    mine = _ancestors(os.getpid())
+    pids = [p for p, w, s in marked_procs() if w == wpid and s == wstart and p not in mine]
+    if pids:
+        left = terminate(pids)
+        rotlog.log("rotator", f"CLEAN leftovers of this wrapper: {pids}" + (f" survived {left}" if left else ""))
+    return pids
+
+
 def with_yolo(args: list[str]) -> list[str]:
     """Start qwen in YOLO mode unless the user chose an approval mode or QWEN_ROT_YOLO=0."""
     if os.environ.get("QWEN_ROT_YOLO", "1") == "0":
@@ -587,26 +761,53 @@ def with_yolo(args: list[str]) -> list[str]:
     return ["--yolo", *args]
 
 
+POLL = float(os.environ.get("QWEN_ROT_POLL", "15"))  # token check interval (token-limited models only)
+TICK = float(os.environ.get("QWEN_ROT_TICK", "1"))  # child / signal / restart-flag check
+
+
+def say(msg: str) -> None:
+    try:
+        print(msg, file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass  # terminal is gone (SIGHUP)
+
+
+def needs_token_check() -> bool:
+    try:
+        return token_limited(current_model(load_json(SETTINGS, {})))
+    except (OSError, ValueError):
+        return False
+
+
 def cmd_wrap(models: list[str], threshold: int, argv: list[str]) -> int:
     qwen = find_qwen()
     if not qwen:
         print("qwen binary not found in PATH", file=sys.stderr)
         return 127
+    me = os.getpid()
+    my_start = proc_start(me)
     pid_file().parent.mkdir(parents=True, exist_ok=True)
-    pid_file().write_text(str(os.getpid()))
+    pid_file().write_text(str(me))
     restart_flag().unlink(missing_ok=True)
-    user_stop = {"v": False}
+    stop = {"sig": 0}
 
-    def on_sig(_signum, _frame):
-        user_stop["v"] = True
+    def on_sig(signum, _frame):
+        stop["sig"] = signum
 
-    signal.signal(signal.SIGINT, on_sig)
-    signal.signal(signal.SIGTERM, on_sig)
+    old_handlers = {s: signal.signal(s, on_sig) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+    child_env = dict(os.environ)
+    child_env[MARKER] = str(me)
+    child_env[f"{MARKER}_START"] = my_start or ""
 
     first = True
     code = 0
+    proc: subprocess.Popen | None = None
     try:
-        while True:
+        try:
+            clean_orphans()
+        except Exception as e:  # noqa: BLE001 - never block qwen start on cleanup
+            rotlog.log("rotator", f"WARN orphan cleanup failed: {e}")
+        while not stop["sig"]:
             info = maybe_rotate(models, threshold, dry=False)
             model = info.get("model") or current_model(load_json(SETTINGS, {}))
             args = strip_session_args(list(argv))
@@ -620,42 +821,57 @@ def cmd_wrap(models: list[str], threshold: int, argv: list[str]) -> int:
                 args = ["--resume", sid, *args]
             if model:
                 args = ["--model", model, *args]
-            print(f"RUN qwen model={model} session={sid or 'new'}", file=sys.stderr)
+            say(f"RUN qwen model={model} session={sid or 'new'}")
             rotlog.log("rotator", f"RUN qwen model={model} session={sid or 'new'} cwd={os.getcwd()}")
-            proc = subprocess.Popen(
-                [qwen, *args],
-                stdin=sys.stdin,
-                stdout=sys.stdout,
-                stderr=sys.stderr,
-            )
+            proc = subprocess.Popen([qwen, *args], env=child_env)  # inherits the terminal fds
             bumped = False
-            while proc.poll() is None:
-                if user_stop["v"]:
-                    stop_proc(proc)
+            last_poll = time.monotonic()
+            while proc.poll() is None and not stop["sig"]:
+                time.sleep(TICK)
+                if stop["sig"] or proc.poll() is not None:
                     break
-                time.sleep(4)
-                if restart_flag().is_file() or maybe_rotate(models, threshold, dry=False).get("rotated"):
+                if restart_flag().is_file():
                     bumped = True
+                elif time.monotonic() - last_poll >= POLL:
+                    last_poll = time.monotonic()
+                    # OpenRouter models are not token-limited: no log parsing at all
+                    if needs_token_check() and maybe_rotate(models, threshold, dry=False).get("rotated"):
+                        bumped = True
+                if bumped:
                     restart_flag().unlink(missing_ok=True)
-                    print("LIMIT hit — restart session on next model", file=sys.stderr)
+                    say("LIMIT hit - restart session on next model")
                     rotlog.log("rotator", "LIMIT hit, restarting session on next model")
                     stop_proc(proc)
+                    kill_marked(me, my_start)
                     break
+            if stop["sig"]:
+                break
             code = proc.returncode if proc.returncode is not None else 0
             first = False
-            if user_stop["v"]:
-                return 130
             if bumped:
                 time.sleep(0.4)
                 continue
-            return code if code is not None else 0
+            return code
+        name = signal.Signals(stop["sig"]).name
+        rotlog.log("rotator", f"STOP {name}: stopping qwen tree")
+        return 128 + stop["sig"]
     finally:
         try:
-            if pid_file().is_file() and pid_file().read_text().strip() == str(os.getpid()):
+            if proc is not None and proc.poll() is None:
+                stop_proc(proc)
+            kill_marked(me, my_start)
+        except Exception as e:  # noqa: BLE001
+            rotlog.log("rotator", f"WARN cleanup on exit failed: {e}")
+        for s, h in old_handlers.items():
+            try:
+                signal.signal(s, h)
+            except (OSError, ValueError, TypeError):
+                pass
+        try:
+            if pid_file().is_file() and pid_file().read_text().strip() == str(me):
                 pid_file().unlink(missing_ok=True)
         except OSError:
             pass
-    return code
 
 
 HOOK_EVENTS = ("SessionStart", "UserPromptSubmit", "Stop", "SessionEnd")
@@ -721,7 +937,10 @@ def cmd_hook(models: list[str], threshold: int) -> int:
             f"(>= {info['threshold']}). Next session model: {info['model']}"
         )
     elif event == "SessionStart":
-        extra = f"[rotator] {info['model']} {info['tokens']}/{info['threshold']}"
+        if info.get("token_limited", True):
+            extra = f"[rotator] {info['model']} {info['tokens']}/{info['threshold']}"
+        else:
+            extra = f"[rotator] {info['model']} (OpenRouter; failover via proxy)"
     out: dict = {}
     if extra:
         out["hookSpecificOutput"] = {
@@ -752,6 +971,7 @@ def set_paths(root: Path) -> None:
     usage_home = QWEN_DIR / "usage_record.jsonl"
     usage_rt = RUNTIME_DIR / "usage_record.jsonl"
     USAGE = usage_rt if usage_rt.is_file() and not usage_home.is_file() else usage_home
+    reset_measure_cache()
 
 
 def main() -> int:

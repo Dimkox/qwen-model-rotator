@@ -54,3 +54,10 @@ def ds_models(qhome, tmp_path, monkeypatch):
     p.write_text("qwen-a\nqwen-b\nqwen-c\n")
     monkeypatch.setattr(r, "DEFAULT_MODELS", p)
     return r.load_models(p, False)
+
+
+@pytest.fixture(autouse=True)
+def test_marker(monkeypatch):
+    """Tests never touch real wrapper-marked processes (QWEN_ROT_WRAPPER_PID)."""
+    monkeypatch.setattr(r, "MARKER", "QWEN_ROT_TEST_WRAPPER_PID")
+    return "QWEN_ROT_TEST_WRAPPER_PID"

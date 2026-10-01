@@ -17,6 +17,7 @@ class Upstream:
     def __init__(self):
         self.behavior = {}
         self.calls = []
+        self.stopped = threading.Event()
         up = self
 
         class H(BaseHTTPRequestHandler):
@@ -41,8 +42,33 @@ class Upstream:
                 up.calls.append(("POST", self.path, model, self.headers.get("Authorization")))
                 b = up.behavior.get(model, (200, None))
                 if isinstance(b, tuple) and b[0] == "sleep":
-                    time.sleep(b[1])
+                    up.stopped.wait(b[1])
                     b = (200, None)
+                if isinstance(b, tuple) and b[0] in ("keepalive", "stall"):
+                    # ("keepalive", secs): SSE comments for secs, then data
+                    # ("stall", secs, keepalive?): one data chunk, then silence (or comments) for secs
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+
+                    def w(data):
+                        self.wfile.write(f"{len(data):X}\r\n".encode() + data + b"\r\n")
+                        self.wfile.flush()
+                    try:
+                        if b[0] == "stall":
+                            w(f"data: {{\"model\":\"{model}\",\"i\":0}}\n\n".encode())
+                        end = time.time() + b[1]
+                        while time.time() < end and not up.stopped.is_set():
+                            if b[0] == "keepalive" or (len(b) > 2 and b[2]):
+                                w(b": OPENROUTER PROCESSING\n\n")
+                            up.stopped.wait(0.2)
+                        for i in range(3):
+                            w(f"data: {{\"model\":\"{model}\",\"i\":{i}}}\n\n".encode())
+                        self.wfile.write(b"0\r\n\r\n")
+                    except OSError:
+                        pass
+                    return
                 if b == "stream":
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
@@ -58,11 +84,14 @@ class Upstream:
                 if body is None:
                     body = {"model": model, "choices": [{"message": {"content": "pong"}}]}
                 raw = json.dumps(body).encode()
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
+                try:  # the proxy may have given up on us already (TTFB)
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                except OSError:
+                    pass
 
         self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
         self.url = f"http://127.0.0.1:{self.srv.server_address[1]}/api/v1"
@@ -74,17 +103,22 @@ class Upstream:
 
 @pytest.fixture
 def env(qhome, monkeypatch, isolated_log):
+    threads0 = threading.active_count()
     up = Upstream()
     monkeypatch.setattr(fp, "UPSTREAM", up.url)
     monkeypatch.setattr(fp, "TIMEOUT", 2)
+    monkeypatch.setattr(fp, "TTFB", 2)
+    monkeypatch.setattr(fp, "IDLE", 2)
     fp.cooldown.clear()
     r.atomic_write(r.SETTINGS, r.apply_model(json.loads(r.SETTINGS.read_text()), "vendor/a:free"))
     srv = ThreadingHTTPServer(("127.0.0.1", 0), fp.H)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{srv.server_address[1]}/v1"
     yield up, base, qhome, isolated_log
+    up.stopped.set()
     srv.shutdown()
     up.srv.shutdown()
+    wait_for(lambda: threading.active_count() <= threads0 and fp.active == 0, timeout=5)
 
 
 def post(base, model, stream=False):
@@ -190,14 +224,23 @@ def test_cooldown_expires(env):
     assert up.posts() == ["vendor/a:free"]
 
 
-def test_unknown_model_tried_first_then_list(env):
+def test_unknown_model_not_preferred_over_list(env):
+    """A model not in models.txt (e.g. one removed from the list that settings still
+    point to) must not be preferred; the list is used top-down, unknown goes last."""
     up, base, home, log = env
-    up.behavior["other/x:free"] = (400, {"error": {"message": "bad"}})
     status, body = post(base, "other/x:free")
     assert json.loads(body)["model"] == "vendor/a:free"
-    assert up.posts() == ["other/x:free", "vendor/a:free"]
-    time.sleep(0.3)
-    assert current(home) == "vendor/a:free"
+    assert up.posts() == ["vendor/a:free"]
+    assert fp.candidates("other/x:free") == ["vendor/a:free", "vendor/b:free", "vendor/c:free", "other/x:free"]
+
+
+def test_unknown_model_used_as_last_resort(env):
+    up, base, home, log = env
+    for m in ("vendor/a:free", "vendor/b:free", "vendor/c:free"):
+        up.behavior[m] = (429, {"error": {"message": "rate"}})
+    status, body = post(base, "other/x:free")
+    assert status == 200 and json.loads(body)["model"] == "other/x:free"
+    assert up.posts() == ["vendor/a:free", "vendor/b:free", "vendor/c:free", "other/x:free"]
 
 
 def test_streaming_passthrough_after_failover(env):
@@ -217,11 +260,12 @@ def test_get_models_passthrough(env):
     assert up.calls[-1][:2] == ("GET", "/api/v1/models")
 
 
-def test_candidates_order(qhome):
+def test_candidates_order_starts_from_top(qhome):
     fp.cooldown.clear()
-    assert fp.candidates("vendor/b:free") == ["vendor/b:free", "vendor/c:free", "vendor/a:free"]
-    fp.cooldown["vendor/c:free"] = time.time() + 60
-    assert fp.candidates("vendor/b:free") == ["vendor/b:free", "vendor/a:free", "vendor/c:free"]
+    assert fp.candidates("vendor/b:free") == ["vendor/a:free", "vendor/b:free", "vendor/c:free"]
+    assert fp.candidates("vendor/c:free") == ["vendor/a:free", "vendor/b:free", "vendor/c:free"]
+    fp.cooldown["vendor/a:free"] = time.time() + 60
+    assert fp.candidates("vendor/c:free") == ["vendor/b:free", "vendor/c:free", "vendor/a:free"]
     fp.cooldown.clear()
 
 
@@ -231,3 +275,131 @@ def test_candidates_ignore_non_openrouter_models(qhome, tmp_path, monkeypatch):
     monkeypatch.setattr(r, "DEFAULT_MODELS", p)
     assert fp.candidates("vendor/a:free") == ["vendor/a:free"]
 
+
+def test_prefers_top_model_even_if_client_asks_for_fallback(env):
+    """Regression: client kept asking for a stuck fallback model and the proxy
+    started from it, so it never went back to the better models."""
+    up, base, home, log = env
+    r.atomic_write(r.SETTINGS, r.apply_model(json.loads(r.SETTINGS.read_text()), "vendor/c:free"))
+    status, body = post(base, "vendor/c:free")
+    assert json.loads(body)["model"] == "vendor/a:free"
+    assert up.posts() == ["vendor/a:free"]
+    assert wait_for(lambda: current(home) == "vendor/a:free")
+
+
+def test_switches_back_when_better_model_cooldown_expires(env):
+    up, base, home, log = env
+    up.behavior["vendor/a:free"] = (429, {"error": {"message": "rate"}})
+    post(base, "vendor/a:free")
+    assert wait_for(lambda: current(home) == "vendor/b:free")
+    up.behavior.pop("vendor/a:free")
+    status, body = post(base, "vendor/b:free")          # a still cooling down
+    assert json.loads(body)["model"] == "vendor/b:free"
+    fp.cooldown["vendor/a:free"] = time.time() - 1      # cooldown over
+    status, body = post(base, "vendor/b:free")
+    assert json.loads(body)["model"] == "vendor/a:free"
+    assert wait_for(lambda: current(home) == "vendor/a:free")
+    assert "SWITCH settings -> vendor/a:free" in log.read_text()
+
+
+def test_ttfb_keepalives_only_fail_over(env):
+    """Headers + SSE keepalive comments but no real token within TTFB -> next model."""
+    up, base, home, log = env
+    fp.TTFB = 1
+    up.behavior["vendor/a:free"] = ("keepalive", 4)
+    up.behavior["vendor/b:free"] = "stream"
+    t0 = time.time()
+    status, body = post(base, "vendor/a:free", stream=True)
+    assert status == 200 and '"model":"vendor/b:free"' in body.decode()
+    assert "vendor/a:free" not in body.decode()
+    assert time.time() - t0 < 3.5
+    assert fp.cooldown.get("vendor/a:free", 0) > time.time()
+    assert "[proxy] FAIL vendor/a:free ttfb>1s" in log.read_text()
+
+
+def test_keepalives_then_data_within_ttfb_pass_through(env):
+    up, base, home, log = env
+    fp.TTFB = 3
+    up.behavior["vendor/a:free"] = ("keepalive", 0.6)
+    status, body = post(base, "vendor/a:free", stream=True)
+    text = body.decode()
+    assert status == 200 and text.count("data: ") == 3 and '"model":"vendor/a:free"' in text
+    assert up.posts() == ["vendor/a:free"]
+
+
+def test_no_headers_within_ttfb_fails_over_and_logs(env):
+    up, base, home, log = env
+    fp.TTFB = 1
+    up.behavior["vendor/a:free"] = ("sleep", 2)
+    status, body = post(base, "vendor/a:free")
+    assert json.loads(body)["model"] == "vendor/b:free"
+    assert "[proxy] FAIL vendor/a:free ttfb>1s" in log.read_text()
+
+
+@pytest.mark.parametrize("keepalive", [False, True])
+def test_mid_stream_stall_closes_client_stream_with_error(env, keepalive):
+    up, base, home, log = env
+    fp.IDLE = 1
+    up.behavior["vendor/a:free"] = ("stall", 6, keepalive)
+    t0 = time.time()
+    status, body = post(base, "vendor/a:free", stream=True)
+    text = body.decode()
+    assert status == 200
+    assert '"i":0' in text and "stalled mid-stream" in text   # first chunk, then error event
+    assert time.time() - t0 < 4
+    assert up.posts() == ["vendor/a:free"]                       # no transparent failover mid-stream
+    assert fp.cooldown.get("vendor/a:free", 0) > time.time()
+    assert "[proxy] STALL vendor/a:free idle>1s" in log.read_text()
+    assert wait_for(lambda: fp.active == 0)                       # handler thread finished
+
+
+def test_request_start_and_end_are_logged(env):
+    up, base, home, log = env
+    up.behavior["vendor/a:free"] = (429, {"error": {"message": "rate"}})
+    post(base, "vendor/b:free")
+    assert wait_for(lambda: "END #" in log.read_text())
+    lines = log.read_text().splitlines()
+    req = [l for l in lines if "[proxy] REQ #" in l][-1]
+    end = [l for l in lines if "[proxy] END #" in l][-1]
+    assert "vendor/b:free msgs=1" in req and "KB stream=0" in req
+    assert " 200 vendor/b:free " in end and "fails=1" in end and "ttfb=" in end
+    assert all(len(l) < 300 for l in lines)
+
+
+def test_failed_request_end_logged_with_status(env):
+    up, base, home, log = env
+    for m in ("vendor/a:free", "vendor/b:free", "vendor/c:free"):
+        up.behavior[m] = (503, {"error": {"message": "down"}})
+    post(base, "vendor/a:free")
+    assert wait_for(lambda: "END #" in log.read_text())
+    end = [l for l in log.read_text().splitlines() if "[proxy] END #" in l][-1]
+    assert " 503 - " in end and "fails=3" in end
+    assert wait_for(lambda: fp.active == 0)
+
+
+def test_client_gone_stops_failover(env):
+    """No stuck work for a client that already hung up: remaining models are not tried."""
+    import socket
+    up, base, home, log = env
+    fp.TTFB = 1
+    up.behavior["vendor/a:free"] = ("sleep", 1.5)
+    port = int(base.split(":")[2].split("/")[0])
+    body = json.dumps({"model": "vendor/a:free", "messages": []}).encode()
+    s = socket.create_connection(("127.0.0.1", port))
+    s.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+              + f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+    time.sleep(0.3)
+    s.close()
+    assert wait_for(lambda: "END #" in log.read_text(), timeout=5)
+    assert up.posts() == ["vendor/a:free"]
+    assert "client-gone" in [l for l in log.read_text().splitlines() if "END #" in l][-1]
+    assert wait_for(lambda: fp.active == 0)
+
+
+def test_activity_detects_real_data_vs_keepalives():
+    a = fp.Activity()
+    assert a.feed(b": OPENROUTER PROC") is False
+    assert a.feed(b"ESSING\n\n") is False
+    assert a.feed(b"\n   \n") is False
+    assert a.feed(b'data: {"x"') is True
+    assert fp.Activity().feed(b'{"choices": []}') is True     # non-stream JSON body
