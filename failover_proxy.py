@@ -11,7 +11,8 @@ settings.json, so settings return to a better model once its cooldown ends.
 
 Once streaming has started a failover is no longer possible: if upstream
 stalls for QWEN_ROT_IDLE seconds the client stream is closed with an error
-event, and the model goes on cooldown.
+event; an in-stream error is passed through. Either way the model goes on
+cooldown.
 """
 from __future__ import annotations
 
@@ -107,6 +108,138 @@ class Activity:
                 return True
         tail = self.carry.strip()
         return bool(tail) and not tail.startswith(b":")
+
+
+CONTENT_KEYS = ("content", "reasoning", "reasoning_content", "reasoning_details", "tool_calls",
+                "function_call", "refusal")
+
+
+class StreamScan:
+    """Looks inside the upstream answer before anything is sent to the client.
+
+    OpenRouter often answers HTTP 200 and then reports the real failure inside
+    the body: an SSE `data: {"error": ...}` event, a choice with
+    finish_reason "error", a stream that ends without any content, or (non
+    streaming) a 200 JSON body with `error` / without `choices`. Until the
+    first event with real content (delta content / reasoning / tool_calls)
+    arrives, such a failure is still retryable on the next model.
+    Keepalive comments and role-only deltas are not content."""
+
+    def __init__(self, sse: bool, chat: bool = True) -> None:
+        self.sse, self.chat = sse, chat
+        self.buf = b""
+        self.content = False
+        self.started = False  # non-SSE: body bytes (not just whitespace) began
+        self.error: tuple[str, object] | None = None  # failure before any content
+        self.mid_errors: list[tuple[str, object]] = []  # failures after content
+
+    def feed(self, data: bytes) -> None:
+        if not self.sse:
+            self.buf += data
+            self.started = self.started or bool(data.strip())
+            return
+        self.buf = (self.buf + data).replace(b"\r\n", b"\n")
+        while b"\n\n" in self.buf and not self.error:
+            ev, self.buf = self.buf.split(b"\n\n", 1)
+            self._event(ev)
+        if len(self.buf) > 4 << 20:  # no event boundary in 4 MB: not SSE we understand
+            self.content, self.buf = True, b""
+
+    def finish(self) -> None:
+        """Upstream closed the body."""
+        if self.sse:
+            if self.buf.strip() and not self.error:
+                self._event(self.buf)
+            self.buf = b""
+            if not self.content and not self.error:
+                self.error = ("stream ended without content", None)
+            return
+        body = self.buf.strip()
+        if not body:
+            self.error = ("empty response body", None)
+            return
+        try:
+            obj = json.loads(body)
+        except ValueError:
+            self.content = True  # not JSON: pass it on unchanged
+            return
+        err = self.error_of(obj)
+        if err:
+            self.error = err
+        elif self.chat and isinstance(obj, dict) and not obj.get("choices"):
+            self.error = ("response without choices", None)
+        else:
+            self.content = True
+
+    def _event(self, ev: bytes) -> None:
+        datas = [ln[5:].strip() for ln in ev.split(b"\n") if ln.startswith(b"data:")]
+        if not datas:
+            return  # keepalive comment / event: line only
+        data = b"\n".join(datas).strip()
+        if data == b"[DONE]":
+            if not self.content and not self.error:
+                self.error = ("stream ended without content", None)
+            return
+        try:
+            obj = json.loads(data)
+        except ValueError:
+            self.content = True  # unknown payload: do not block it
+            return
+        err = self.error_of(obj)
+        if err:
+            if self.content:
+                self.mid_errors.append(err)
+            elif not self.error:
+                self.error = err
+            return
+        if not self.content and self.has_content(obj):
+            self.content = True
+
+    @staticmethod
+    def error_of(obj) -> tuple[str, object] | None:
+        if not isinstance(obj, dict):
+            return None
+        e = obj.get("error")
+        if e:
+            if isinstance(e, dict):
+                msg = str(e.get("message") or json.dumps(e))
+                meta = e.get("metadata")
+                raw = meta.get("raw") if isinstance(meta, dict) else None
+                if isinstance(raw, str) and raw and raw not in msg:
+                    msg += f" ({raw})"
+                return msg, e.get("code")
+            return str(e), None
+        for ch in obj.get("choices") or []:
+            if not isinstance(ch, dict):
+                continue
+            fr, nfr = ch.get("finish_reason"), ch.get("native_finish_reason")
+            if fr == "error" or "error" in str(nfr or "").lower():
+                ce = ch.get("error")
+                if isinstance(ce, dict):
+                    return str(ce.get("message") or ce), ce.get("code")
+                return str(ce or f"finish_reason={fr} native={nfr}"), None
+        return None
+
+    @staticmethod
+    def has_content(obj) -> bool:
+        if not isinstance(obj, dict):
+            return True
+        for ch in obj.get("choices") or []:
+            if not isinstance(ch, dict):
+                continue
+            if ch.get("text"):
+                return True
+            d = ch.get("delta") or ch.get("message")
+            if isinstance(d, dict) and any(d.get(k) for k in CONTENT_KEYS):
+                return True
+        return False
+
+
+def _code_int(code) -> int | None:
+    try:
+        return int(code)
+    except (TypeError, ValueError):
+        return None
 
 
 def _set_timeout(resp, secs: float) -> None:
@@ -256,28 +389,50 @@ class H(BaseHTTPRequestHandler):
                 res["fails"] += 1
                 log(f"FAIL {model} {why} #{rid} -> next")
                 continue
-            # headers are in; wait for the first real data (keepalives do not count)
-            act, buf, eof, err = Activity(), [], False, None
+            # headers are in; wait for the first real content (keepalives, role-only
+            # deltas do not count) and look for errors reported inside a 200 body
+            ct = (resp.headers.get("Content-Type") or "").lower()
+            sse = "event-stream" in ct or (bool(payload.get("stream")) and "json" not in ct)
+            scan = StreamScan(sse, chat="completions" in self.path)
+            buf, eof, err = [], False, None
             try:
-                while True:
-                    left = TTFB - (time.monotonic() - t_try)
-                    if left <= 0:
-                        err = f"ttfb>{TTFB:g}s"
-                        break
+                while not (scan.content or scan.error):
+                    if scan.started:  # non-stream body is arriving: generation is done
+                        left = IDLE
+                    else:
+                        left = TTFB - (time.monotonic() - t_try)
+                        if left <= 0:
+                            err = f"ttfb>{TTFB:g}s"
+                            break
                     _set_timeout(resp, left)
                     chunk = resp.read1(65536)
                     if not chunk:
                         eof = True
+                        scan.finish()
                         break
                     buf.append(chunk)
-                    if act.feed(chunk):
-                        break
+                    scan.feed(chunk)
                     if self._client_gone():
                         resp.close()
                         res["note"] += " client-gone"
                         return
             except Exception as e:  # noqa: BLE001
                 err = f"ttfb>{TTFB:g}s" if isinstance(e, TimeoutError) else short(str(e) or type(e).__name__, 120)
+            if not err and scan.error:
+                resp.close()
+                msg, code = scan.error
+                ic = _code_int(code)
+                last_code = ic if ic and 400 <= ic <= 599 else 502
+                last_body = json.dumps({"error": {"message": f"{model}: {msg}", "code": code}}).encode()
+                where = "in-stream" if scan.sse else "in-200"
+                if ic in (401, 402) or any(m.lower() in msg.lower() for m in FATAL_MARKERS):
+                    log(f"FATAL {model} {where} {code} {short(msg, 200)} #{rid}")
+                    res["note"] += " fatal"
+                    break
+                cooldown[model] = time.time() + COOLDOWN
+                res["fails"] += 1
+                log(f"FAIL {model} {where} {code} {short(msg)} #{rid} -> next")
+                continue
             if err:
                 resp.close()
                 last_code = 504
@@ -290,19 +445,32 @@ class H(BaseHTTPRequestHandler):
             res.update(status=resp.status, model=model, ttfb=time.monotonic() - t0)
             threading.Thread(target=switch_to, args=(model,), daemon=True).start()
             with resp:
-                self._relay(rid, model, resp, buf, eof, act, res)
+                self._relay(rid, model, resp, buf, eof, scan, res)
             return
         res["status"] = last_code
         self._send_error_body(last_code, last_body)
 
-    def _relay(self, rid, model, resp, buf, eof, act, res) -> None:
-        """Stream the answer; on an upstream stall end the stream with an error event."""
-        sse = "event-stream" in (resp.headers.get("Content-Type") or "")
+    def _relay(self, rid, model, resp, buf, eof, scan, res) -> None:
+        """Stream the answer. No failover is possible any more: an upstream stall
+        ends the stream with an error event; an in-stream error is passed through.
+        Both put the model on cooldown."""
         self._start_chunked(resp)
         for chunk in buf:
             self._chunk(chunk)
+        act = Activity()
         last_real = time.monotonic()
         problem = None
+        seen_errors = 0
+
+        def mid_errors():
+            nonlocal seen_errors
+            for msg, code in scan.mid_errors[seen_errors:]:
+                cooldown[model] = time.time() + COOLDOWN
+                res["note"] += " miderr"
+                log(f"MIDERR {model} {code} {short(msg)} after content #{rid}, passed through")
+            seen_errors = len(scan.mid_errors)
+
+        mid_errors()
         while not eof:
             left = IDLE - (time.monotonic() - last_real)
             if left <= 0:
@@ -315,15 +483,19 @@ class H(BaseHTTPRequestHandler):
                 problem = f"idle>{IDLE:g}s" if isinstance(e, TimeoutError) else short(str(e) or type(e).__name__, 120)
                 break
             if not chunk:
+                scan.finish()
+                mid_errors()
                 break
             if act.feed(chunk):
                 last_real = time.monotonic()
+            scan.feed(chunk)
             self._chunk(chunk)
+            mid_errors()
         if problem:
             cooldown[model] = time.time() + COOLDOWN
             res["note"] += f" stall({problem})"
             log(f"STALL {model} {problem} mid-stream #{rid}, closing client stream")
-            if sse:
+            if scan.sse:
                 err = {"error": {"message": f"qwen-rot proxy: {model} stalled mid-stream ({problem}); retry",
                                  "code": 504}}
                 self._chunk(b"\n\ndata: " + json.dumps(err).encode() + b"\n\n")
