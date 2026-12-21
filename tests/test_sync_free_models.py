@@ -78,3 +78,46 @@ def test_http_error_leaves_files_untouched(tmp_path, monkeypatch):
         syncer.sync(tmp_path)
     assert (tmp_path / "models-openrouter.txt").read_text() == "original\n"
     assert (tmp_path / "models.txt").read_text() == "original\n"
+
+
+def test_real_lists_keep_comments_and_manual_entries_without_restoring_denied_models(tmp_path):
+    fixtures = Path(__file__).parent / "fixtures" / "curated-models"
+    originals = {}
+    for name in ("models-openrouter.txt", "models.txt"):
+        originals[name] = (fixtures / name).read_bytes()
+        (tmp_path / name).write_bytes(originals[name])
+    deny_file = Path(syncer.__file__).parent / "models-deny.txt"
+    if deny_file.exists():
+        (tmp_path / deny_file.name).write_bytes(deny_file.read_bytes())
+    denied = (
+        "qwen/qwen3.8-27b:free", "thinkingmachines/inkling:free",
+        "thinkingmachines/inkling-small:free", "google/gemma-4-26b-a4b-it:free",
+        "google/gemma-4-31b-it:free", "google/gemma-4-new:free",
+        "nvidia/nemotron-3.5-lightning:free", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+        "poolside/laguna-xs-2.1:free", "liquid/lfm-2.5-2.6b:free",
+    )
+    eligible = [
+        "nvidia/nemotron-3-ultra-550b-a55b:free", "poolside/laguna-s-2.1:free",
+        "cohere/north-mini-code:free", "example/new:free",
+    ]
+    syncer.sync(tmp_path, models=eligible + list(denied))
+    for name, old in originals.items():
+        new = (tmp_path / name).read_bytes()
+        assert [x for x in new.splitlines() if x.startswith(b"#")] == [
+            x for x in old.splitlines() if x.startswith(b"#")
+        ]
+        lines = new.decode("utf-8").splitlines()
+        assert "openrouter/free" in lines
+        assert lines[-1] == "example/new:free"
+        assert not set(denied).intersection(lines)
+    catalog = (tmp_path / "models-openrouter.txt").read_bytes()
+    assert catalog.splitlines()[1] == b"stealth/space-bunny-alpha"
+
+
+def test_comment_exclusions_are_shared_without_reformatting_crlf(tmp_path):
+    original = b"# manually removed: vendor/blocked:free\r\nrouter/custom  \r\n"
+    (tmp_path / "models.txt").write_bytes(original)
+    (tmp_path / "models-openrouter.txt").write_bytes(b"router/catalog\r\n")
+    syncer.sync(tmp_path, models=["a/x:free", "b/x:free", "c/x:free", "vendor/blocked:free"])
+    assert (tmp_path / "models.txt").read_bytes() == original + b"a/x:free\r\nb/x:free\r\nc/x:free\r\n"
+    assert (tmp_path / "models-openrouter.txt").read_bytes() == b"router/catalog\r\na/x:free\r\nb/x:free\r\nc/x:free\r\n"

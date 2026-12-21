@@ -2,8 +2,10 @@
 """Synchronize free, tool-capable OpenRouter models."""
 from __future__ import annotations
 
+from fnmatch import fnmatchcase
 import json
 import os
+import re
 import sys
 import tempfile
 import urllib.error
@@ -13,6 +15,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 URL = "https://openrouter.ai/api/v1/models"
 MIN_FREE_MODELS = 3
+COMMENT_MODEL = re.compile(r"[a-z0-9][a-z0-9._-]*/[a-z0-9._*-]+(?:\(-[a-z0-9._-]+\))?(?::[a-z0-9.*_-]+)?")
+OPTIONAL_SUFFIX = re.compile(r"\((-[a-z0-9._-]+)\)")
 
 
 def fetch_models(url: str = URL, opener=None) -> list[str]:
@@ -41,19 +45,54 @@ def fetch_models(url: str = URL, opener=None) -> list[str]:
     return list(dict.fromkeys(names))
 
 
-def read_list(path: Path) -> list[str]:
-    if not path.exists():
-        return []
-    return list(dict.fromkeys(line.strip() for line in path.read_text(encoding="utf-8").splitlines()
-                              if line.strip() and not line.lstrip().startswith("#")))
+def model_id(line: str) -> str:
+    return line.partition("#")[0].strip()
 
 
-def atomic_lines(path: Path, lines: list[str]) -> None:
+def managed(name: str) -> bool:
+    return name.endswith(":free")
+
+
+def comment_exclusions(lines: list[str]) -> set[str]:
+    blocked = set()
+    for line in lines:
+        for name in COMMENT_MODEL.findall(line.partition("#")[2]):
+            match = OPTIONAL_SUFFIX.search(name)
+            if match:
+                blocked.add(name[:match.start()] + name[match.end():])
+                name = name[:match.start()] + match[1] + name[match.end():]
+            blocked.add(name)
+    return blocked
+
+
+def update_lines(lines: list[str], eligible: list[str]) -> tuple[str, list[str], list[str]]:
+    allowed = set(eligible)
+    existing = {model_id(line) for line in lines}
+    added = [name for name in eligible if name not in existing]
+    removed = []
+    kept = []
+    for line in lines:
+        name = model_id(line)
+        if managed(name) and name not in allowed:
+            if name not in removed:
+                removed.append(name)
+        else:
+            kept.append(line)
+    if added:
+        newline = next(("\r\n" if line.endswith("\r\n") else "\n"
+                        for line in lines if line.endswith("\n")), "\n")
+        if kept and not kept[-1].endswith(("\r", "\n")):
+            kept[-1] += newline
+        kept.extend(name + newline for name in added)
+    return "".join(kept), added, removed
+
+
+def atomic_text(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            stream.write("".join(f"{line}\n" for line in lines))
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as stream:
+            stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temp_name, path)
@@ -67,25 +106,31 @@ def atomic_lines(path: Path, lines: list[str]) -> None:
 
 def sync(root: Path = ROOT, *, models: list[str] | None = None) -> tuple[list[str], list[str]]:
     # Fetch and validate before touching either target file.
-    candidates = fetch_models() if models is None else list(dict.fromkeys(models))
+    supplied = fetch_models() if models is None else models
+    candidates = list(dict.fromkeys(name for name in supplied if managed(name)))
     if len(candidates) < MIN_FREE_MODELS:
         raise ValueError(f"only {len(candidates)} eligible free models")
-    deny = set(read_list(root / "models-deny.txt"))
-    eligible = [name for name in candidates if name not in deny]
+    paths = (root / "models-openrouter.txt", root / "models.txt")
+    backups = [path.read_bytes() if path.exists() else None for path in paths]
+    lines = [data.decode("utf-8").splitlines(keepends=True) if data is not None else []
+             for data in backups]
+    deny_path = root / "models-deny.txt"
+    deny = set()
+    if deny_path.exists():
+        deny.update(filter(None, map(model_id, deny_path.read_text(encoding="utf-8").splitlines())))
+    for old in lines:
+        deny.update(comment_exclusions(old))
+    eligible = [name for name in candidates if not any(fnmatchcase(name, pattern) for pattern in deny)]
     if len(eligible) < MIN_FREE_MODELS:
         raise ValueError(f"only {len(eligible)} eligible free models after deny list")
-    paths = (root / "models-openrouter.txt", root / "models.txt")
-    old_lists = [read_list(path) for path in paths]
-    allowed = set(eligible)
-    new_lists = [[name for name in old if name in allowed] + [name for name in eligible if name not in old]
-                 for old in old_lists]
-    added = [name for name in eligible if name not in old_lists[0]]
-    removed = [name for name in old_lists[0] if name not in allowed]
-    # Prepare both files first, then replace each atomically. Preserve old bytes if preparation fails.
-    backups = [path.read_bytes() if path.exists() else None for path in paths]
+    updated = [update_lines(old, eligible) for old in lines]
+    added = list(dict.fromkeys(name for _, additions, _ in updated for name in additions))
+    removed = list(dict.fromkeys(name for _, _, removals in updated for name in removals))
+    # Prepare the complete contents before replacing either file.
     try:
-        for path, values in zip(paths, new_lists):
-            atomic_lines(path, values)
+        for path, (content, _, _), previous in zip(paths, updated, backups):
+            if content.encode("utf-8") != previous:
+                atomic_text(path, content)
     except BaseException:
         for path, data in zip(paths, backups):
             if data is None:
