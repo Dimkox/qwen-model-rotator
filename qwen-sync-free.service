@@ -1,0 +1,6 @@
+[Unit]
+Description=Synchronize free OpenRouter models
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /home/pall/.qwen/rotator/sync_free_models.py
