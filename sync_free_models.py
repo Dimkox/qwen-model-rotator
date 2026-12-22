@@ -2,6 +2,7 @@
 """Synchronize free, tool-capable OpenRouter models."""
 from __future__ import annotations
 
+import argparse
 from fnmatch import fnmatchcase
 import json
 import os
@@ -141,9 +142,15 @@ def sync(root: Path = ROOT, *, models: list[str] | None = None) -> tuple[list[st
     return added, removed
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, default=ROOT,
+                        help="existing staged model-cache directory (default: alongside script)")
+    args = parser.parse_args(argv)
     try:
-        added, removed = sync()
+        if not args.root.is_dir():
+            raise ValueError(f"model-cache directory does not exist: {args.root}")
+        added, removed = sync(args.root)
     except (OSError, ValueError, urllib.error.URLError, json.JSONDecodeError) as exc:
         print(f"sync failed: {exc}", file=sys.stderr)
         return 1

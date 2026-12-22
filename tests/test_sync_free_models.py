@@ -121,3 +121,42 @@ def test_comment_exclusions_are_shared_without_reformatting_crlf(tmp_path):
     syncer.sync(tmp_path, models=["a/x:free", "b/x:free", "c/x:free", "vendor/blocked:free"])
     assert (tmp_path / "models.txt").read_bytes() == original + b"a/x:free\r\nb/x:free\r\nc/x:free\r\n"
     assert (tmp_path / "models-openrouter.txt").read_bytes() == b"router/catalog\r\na/x:free\r\nb/x:free\r\nc/x:free\r\n"
+
+
+def test_update_command_refreshes_only_the_requested_staging_directory(tmp_path, monkeypatch, capsys):
+    source = tmp_path / 'source'
+    stage = tmp_path / 'stage'
+    source.mkdir()
+    stage.mkdir()
+    for directory in (source, stage):
+        for name in ('models.txt', 'models-openrouter.txt'):
+            (directory / name).write_text('b/x:free\na/x:free\nold/x:free\n')
+    (stage / 'models-deny.txt').write_text('blocked/x:free\n')
+    monkeypatch.setattr(syncer, 'ROOT', source)
+    calls = []
+
+    def fetch():
+        calls.append(True)
+        return ['a/x:free', 'b/x:free', 'new/x:free', 'blocked/x:free']
+
+    monkeypatch.setattr(syncer, 'fetch_models', fetch)
+    assert syncer.main(['--root', str(stage)]) == 0
+    assert calls == [True]
+    for name in ('models.txt', 'models-openrouter.txt'):
+        assert (source / name).read_text() == 'b/x:free\na/x:free\nold/x:free\n'
+        assert (stage / name).read_text() == 'b/x:free\na/x:free\nnew/x:free\n'
+    assert 'added 1' in capsys.readouterr().out
+
+
+def test_update_command_retains_last_working_cache_on_fetch_failure(tmp_path, monkeypatch, capsys):
+    for name in ('models.txt', 'models-openrouter.txt'):
+        (tmp_path / name).write_bytes(b'a/x:free\n')
+
+    def fail():
+        raise ValueError('catalog unavailable')
+
+    monkeypatch.setattr(syncer, 'fetch_models', fail)
+    assert syncer.main(['--root', str(tmp_path)]) == 1
+    for name in ('models.txt', 'models-openrouter.txt'):
+        assert (tmp_path / name).read_bytes() == b'a/x:free\n'
+    assert 'catalog unavailable' in capsys.readouterr().err

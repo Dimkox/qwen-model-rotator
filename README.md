@@ -19,6 +19,16 @@ Model rotator for Qwen Code (`qwen`).
 
 Localhost must bypass any HTTP proxy (`NO_PROXY=127.0.0.1,localhost`); `rotate.py` sets this for the wrapper.
 
+## Getzilla Factory: refresh free models on installation and update
+
+The checked-in lists are initial seeds and policy, not a live OpenRouter catalog. After installing or updating the rotator (before publishing the staged update), copy the last working `models.txt` and `models-openrouter.txt` into the existing staging directory, together with the versioned `models-deny.txt`. For a first installation use the repository seeds. Then run exactly once:
+
+```sh
+python3 /path/to/updated/sync_free_models.py --root /path/to/staged/model-cache
+```
+
+This queries the public OpenRouter model catalog (no API key or inference), filters for `:free` IDs with zero prompt/completion pricing, tool support and at least 32768 context tokens, preserves existing eligible preference order, excludes the deny list, appends new eligible models, and removes unavailable managed models. On HTTP/invalid/too-small results it exits nonzero and keeps the previous lists; the installer must not publish the failed staged cache or overwrite the live one. On success publish the staged files via the normal installation/update procedure. Do not commit the generated model list back to Git. Factory does not enable `qwen-sync-free.timer`; the legacy user timer remains available for a standalone Qwen installation only.
+
 Tests: `python3 -m pytest -q` (fake upstream, no network).
 
 ## Logs
