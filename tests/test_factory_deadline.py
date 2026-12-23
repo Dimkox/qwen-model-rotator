@@ -1,10 +1,12 @@
 """Factory strict end-to-end deadline regressions, without provider calls."""
 import http.client
+import io
 import json
 import socket
 import threading
 import time
 import unittest
+import urllib.error
 from unittest.mock import patch
 
 from test_factory_free_profile import MODELS, FakeResponse, make_handler, payload
@@ -81,6 +83,52 @@ class FactoryDeadlineTests(unittest.TestCase):
 
 
 class SocketDeadlineTests(unittest.TestCase):
+    def test_slow_client_error_body_releases_handler_without_second_status(self):
+        client, server = socket.socketpair()
+        self.addCleanup(client.close)
+        self.addCleanup(server.close)
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+        body = json.dumps(payload()).encode()
+        request = (f"POST /chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                   f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n").encode() + body
+        error = urllib.error.HTTPError("https://example.invalid", 401, "synthetic",
+                                       {}, io.BytesIO(b"x" * 1048576))
+        thread_errors = []
+
+        def handle():
+            try:
+                fp.H(server, ("local", 0), object())
+            except Exception as exc:
+                thread_errors.append(type(exc).__name__)
+            finally:
+                server.close()
+
+        with patch.object(fp, "FACTORY_FREE_MODELS", MODELS), \
+                patch.object(fp, "_FACTORY_TOTAL_SECONDS", 0.15), \
+                patch.object(fp, "active", 0), patch.object(fp, "log"), \
+                patch.object(fp, "_open_upstream", side_effect=error):
+            thread = threading.Thread(target=handle, daemon=True)
+            thread.start()
+            try:
+                client.sendall(request)
+                # The client does not read any response until after the budget.
+                thread.join(0.6)
+                self.assertFalse(thread.is_alive(), "blocked response exceeded Factory deadline")
+                self.assertEqual(fp.active, 0)
+                client.settimeout(0.3)
+                received = bytearray()
+                while True:
+                    data = client.recv(65536)
+                    if not data:
+                        break
+                    received += data
+                self.assertTrue(received.startswith(b"HTTP/1.1 401"))
+                self.assertEqual(received.count(b"HTTP/1.1 "), 1)
+                self.assertEqual(thread_errors, [])
+            finally:
+                client.close()
+                thread.join(1)
+
     def test_stalled_dns_does_not_accumulate_resolver_threads(self):
         entered = threading.Event()
         release = threading.Event()

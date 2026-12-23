@@ -521,11 +521,19 @@ class H(BaseHTTPRequestHandler):
         return UPSTREAM.rstrip("/") + path
 
     def _send_error_body(self, code: int, body: bytes, headers=None) -> None:
+        deadline = _FACTORY_DEADLINE.get()
+        if deadline is not None:
+            self.connection.settimeout(deadline.remaining(IDLE))
+            self._factory_response_started = True
         self.send_response(code)
         ct = (headers or {}).get("Content-Type", "application/json") if headers else "application/json"
         self.send_header("Content-Type", ct)
         self.send_header("Content-Length", str(len(body)))
+        if deadline is not None:
+            self.connection.settimeout(deadline.remaining(IDLE))
         self.end_headers()
+        if deadline is not None:
+            self.connection.settimeout(deadline.remaining(IDLE))
         self.wfile.write(body)
 
     def _start_chunked(self, resp) -> None:
@@ -626,18 +634,21 @@ class H(BaseHTTPRequestHandler):
                 self._failover(rid, payload, res, t0)
             else:
                 self._factory_response_started = False
-                with _Deadline(_FACTORY_TOTAL_SECONDS, self._client_gone):
-                    try:
+                try:
+                    with _Deadline(_FACTORY_TOTAL_SECONDS, self._client_gone):
                         self._failover(rid, payload, res, t0)
-                    except TimeoutError:
-                        res.update(status=504, note=" factory_deadline_exceeded")
-                        self.close_connection = True
-                        if not self._factory_response_started:
-                            # A local 504 may be sent after the upstream budget
-                            # expires, but a blocked client cannot hold the slot.
-                            if hasattr(self, "connection"):
-                                self.connection.settimeout(0.1)
-                            self._send_error_body(504, b'{"error":{"code":"factory_deadline_exceeded"}}')
+                except TimeoutError:
+                    res["note"] += " factory_deadline_exceeded"
+                    self.close_connection = True
+                    if not self._factory_response_started:
+                        # Only an unstarted response gets a short local error
+                        # reserve, bounded across headers and body as well.
+                        res["status"] = 504
+                        try:
+                            with _Deadline(0.1):
+                                self._send_error_body(504, b'{"error":{"code":"factory_deadline_exceeded"}}')
+                        except TimeoutError:
+                            pass
         except (BrokenPipeError, ConnectionResetError):
             res["note"] += " client-gone"
         finally:
