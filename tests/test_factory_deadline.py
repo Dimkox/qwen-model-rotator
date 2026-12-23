@@ -98,14 +98,16 @@ class SocketDeadlineTests(unittest.TestCase):
         def handle():
             try:
                 fp.H(server, ("local", 0), object())
-            except Exception as exc:
-                thread_errors.append(type(exc).__name__)
             finally:
                 server.close()
+
+        def capture_thread_error(args):
+            thread_errors.append(args.exc_type.__name__)
 
         with patch.object(fp, "FACTORY_FREE_MODELS", MODELS), \
                 patch.object(fp, "_FACTORY_TOTAL_SECONDS", 0.15), \
                 patch.object(fp, "active", 0), patch.object(fp, "log"), \
+                patch.object(threading, "excepthook", capture_thread_error), \
                 patch.object(fp, "_open_upstream", side_effect=error):
             thread = threading.Thread(target=handle, daemon=True)
             thread.start()
