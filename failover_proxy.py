@@ -22,6 +22,7 @@ import os
 import re
 import select
 import socket
+import stat
 import sys
 import threading
 import time
@@ -33,6 +34,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import rotate as r  # noqa: E402
 import rotlog  # noqa: E402
+from sync_free_models import canonical_free
 
 UPSTREAM = os.environ.get("QWEN_ROT_UPSTREAM", "https://openrouter.ai/api/v1")
 PORT = int(os.environ.get("QWEN_ROT_PROXY_PORT", "18790"))
@@ -47,6 +49,110 @@ lock = threading.Lock()
 cooldown: dict[str, float] = {}
 _ids = itertools.count(1)
 active = 0  # requests in flight (visible in logs, checked by tests for stuck threads)
+FACTORY_FREE_MODELS: tuple[str, ...] | None = None
+FACTORY_HTTPS_PROXY: str | None = None
+_FACTORY_APPROVED_PROXY = "http://127.0.0.1:11080"
+_FACTORY_ROUTES = frozenset({"/chat/completions", "/v1/chat/completions"})
+_FACTORY_REQUEST_LIMIT = 4 * 1024 * 1024
+
+
+def load_factory_free_snapshot(path: Path) -> tuple[str, ...]:
+    if path.anchor != "/" or ".." in path.parts or not path.name:
+        raise ValueError("Factory snapshot requires an absolute normalized path")
+    directories = []
+    try:
+        euid = os.geteuid()
+        directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        directories.append(os.open("/", directory_flags))
+        for index, component in enumerate(path.parent.parts[1:]):
+            directories.append(os.open(component, directory_flags, dir_fd=directories[-1]))
+            info = os.fstat(directories[-1])
+            sticky_root = info.st_uid == 0 and bool(info.st_mode & stat.S_ISVTX)
+            immediate = index == len(path.parent.parts) - 2
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, euid)
+                    or (info.st_mode & 0o022 and (immediate or not sticky_root))):
+                raise ValueError("Factory snapshot ancestry is not trusted")
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directories[-1])
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid not in (0, os.geteuid())
+                    or stat.S_IMODE(info.st_mode) & 0o077 or info.st_nlink != 1):
+                raise ValueError("Factory snapshot is not a private regular file")
+            raw = stream.read(65_537)
+    except (OSError, AttributeError) as exc:
+        raise ValueError("Factory snapshot unavailable") from exc
+    finally:
+        for directory in reversed(directories):
+            os.close(directory)
+    if len(raw) > 65_536:
+        raise ValueError("Factory snapshot too large")
+    try:
+        names = tuple(raw.decode("ascii").splitlines())
+    except UnicodeError as exc:
+        raise ValueError("Factory snapshot encoding invalid") from exc
+    if not 1 <= len(names) <= 128 or any(not canonical_free(name) for name in names) or len(set(names)) != len(names):
+        raise ValueError("Factory snapshot requires unique canonical :free model IDs")
+    return names
+
+
+def _factory_payload(raw: bytes) -> dict:
+    def pairs(items):
+        result = {}
+        for key, value in items:
+            if key in result:
+                raise ValueError("duplicate key")
+            result[key] = value
+        return result
+
+    def reject_constant(_value):
+        raise ValueError("invalid JSON value")
+
+    payload = json.loads(raw.decode("utf-8"), object_pairs_hook=pairs, parse_constant=reject_constant)
+    # This dedicated Factory text-chat profile starts with the landing slot.
+    # Alternate model arrays, routing overrides, plugins and tools are not in
+    # this closed profile and must never reach OpenRouter.
+    if (type(payload) is not dict or set(payload) - {"model", "stream", "messages", "max_tokens"}
+            or not canonical_free(payload.get("model")) or payload["model"] not in FACTORY_FREE_MODELS
+            or type(payload.get("stream", False)) is not bool):
+        raise ValueError("Factory profile rejected")
+    messages = payload.get("messages")
+    if (not isinstance(messages, list) or not messages
+            or any(type(message) is not dict or set(message) != {"role", "content"}
+                   or message["role"] not in ("system", "user", "assistant")
+                   or not isinstance(message["content"], str) for message in messages)):
+        raise ValueError("Factory messages rejected")
+    if "max_tokens" in payload and (type(payload["max_tokens"]) is not int or payload["max_tokens"] <= 0):
+        raise ValueError("Factory max_tokens rejected")
+    return payload
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _factory_proxy_mapping(configured):
+    if configured is None:
+        return {}
+    if configured != _FACTORY_APPROVED_PROXY:
+        raise ValueError("Factory HTTPS proxy is not the approved loopback route")
+    # urllib's ProxyHandler consults NO_PROXY even for an explicit mapping.
+    # An explicit route must fail closed rather than silently connect directly.
+    if urllib.request.proxy_bypass("openrouter.ai"):
+        raise ValueError("Factory explicit HTTPS proxy would be bypassed")
+    return {"https": configured}
+
+
+def _open_upstream(req, *, timeout):
+    if FACTORY_FREE_MODELS is not None:
+        if req.get_method() != "POST" or req.full_url != "https://openrouter.ai/api/v1/chat/completions":
+            raise ValueError("Factory upstream route rejected")
+        # Preserve existing authorization, but never follow a strict inference
+        # request to another URL or inherit an unrelated proxy environment.
+        proxies = _factory_proxy_mapping(FACTORY_HTTPS_PROXY)
+        return urllib.request.build_opener(urllib.request.ProxyHandler(proxies), _NoRedirect()).open(
+            req, timeout=timeout)
+    return urllib.request.urlopen(req, timeout=timeout)
 
 
 def log(msg: str) -> None:
@@ -58,6 +164,8 @@ def short(text: str, n: int = 160) -> str:
 
 
 def models() -> list[str]:
+    if FACTORY_FREE_MODELS is not None:
+        return list(FACTORY_FREE_MODELS)
     return [m for m in r.load_models(r.DEFAULT_MODELS, False) if "/" in m]
 
 
@@ -68,7 +176,10 @@ def candidates(asked: str) -> list[str]:
     for a weak fallback model must not keep the proxy stuck on it. A requested
     model that is not in models.txt is tried only after the whole list."""
     order = models()
-    if asked and asked not in order:
+    if FACTORY_FREE_MODELS is not None:
+        if not canonical_free(asked) or asked not in FACTORY_FREE_MODELS:
+            return []
+    elif asked and asked not in order:
         order = order + [asked]
     now = time.time()
     fresh = [m for m in order if cooldown.get(m, 0) <= now]
@@ -316,7 +427,13 @@ class H(BaseHTTPRequestHandler):
         except OSError:
             return True
 
+    def _factory_refuse(self):
+        self.close_connection = True
+        self._send_error_body(400, b'{"error":{"code":"factory_free_profile_rejected"}}')
+
     def do_GET(self):
+        if FACTORY_FREE_MODELS is not None:
+            return self._factory_refuse()
         req = urllib.request.Request(self._url(), headers=self._headers(None), method="GET")
         try:
             with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
@@ -328,14 +445,30 @@ class H(BaseHTTPRequestHandler):
 
     def do_POST(self):
         global active
-        n = int(self.headers.get("Content-Length") or 0)
-        raw = self.rfile.read(n) if n else b""
-        try:
-            payload = json.loads(raw or b"{}")
-        except json.JSONDecodeError:
-            payload = None
-        if not isinstance(payload, dict) or "model" not in payload:
-            return self._forward_raw(raw)
+        if FACTORY_FREE_MODELS is not None:
+            if self.path not in _FACTORY_ROUTES:
+                return self._factory_refuse()
+            lengths = self.headers.get_all("Content-Length") or []
+            if (len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,8}", lengths[0])
+                    or not 1 <= (n := int(lengths[0])) <= _FACTORY_REQUEST_LIMIT
+                    or self.headers.get_all("Transfer-Encoding")):
+                return self._factory_refuse()
+            raw = self.rfile.read(n)
+            if len(raw) != n:
+                return self._factory_refuse()
+            try:
+                payload = _factory_payload(raw)
+            except (ValueError, RecursionError):
+                return self._factory_refuse()
+        else:
+            n = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(n) if n else b""
+            try:
+                payload = json.loads(raw or b"{}")
+            except json.JSONDecodeError:
+                payload = None
+            if not isinstance(payload, dict) or "model" not in payload:
+                return self._forward_raw(raw)
         rid = next(_ids)
         with lock:
             active += 1
@@ -367,7 +500,7 @@ class H(BaseHTTPRequestHandler):
             req = urllib.request.Request(self._url(), data=body, headers=self._headers(len(body)), method="POST")
             t_try = time.monotonic()
             try:
-                resp = urllib.request.urlopen(req, timeout=TTFB)
+                resp = _open_upstream(req, timeout=TTFB)
             except urllib.error.HTTPError as e:
                 last_code, last_body = e.code, e.read()
                 text = last_body.decode("utf-8", "replace")
@@ -443,7 +576,8 @@ class H(BaseHTTPRequestHandler):
                 continue
             cooldown.pop(model, None)
             res.update(status=resp.status, model=model, ttfb=time.monotonic() - t0)
-            threading.Thread(target=switch_to, args=(model,), daemon=True).start()
+            if FACTORY_FREE_MODELS is None:
+                threading.Thread(target=switch_to, args=(model,), daemon=True).start()
             with resp:
                 self._relay(rid, model, resp, buf, eof, scan, res)
             return
@@ -502,6 +636,8 @@ class H(BaseHTTPRequestHandler):
         self._end_chunked()
 
     def _forward_raw(self, raw: bytes):
+        if FACTORY_FREE_MODELS is not None:
+            return self._factory_refuse()
         req = urllib.request.Request(self._url(), data=raw, headers=self._headers(len(raw)), method="POST")
         try:
             with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
@@ -513,6 +649,18 @@ class H(BaseHTTPRequestHandler):
 
 
 def main() -> int:
+    global FACTORY_FREE_MODELS, FACTORY_HTTPS_PROXY
+    if "QWEN_ROT_FACTORY_FREE_SNAPSHOT" in os.environ:
+        try:
+            if UPSTREAM.rstrip("/") != "https://openrouter.ai/api/v1":
+                raise ValueError("Factory profile requires the configured OpenRouter HTTPS endpoint")
+            proxy = os.environ.get("QWEN_ROT_FACTORY_HTTPS_PROXY")
+            _factory_proxy_mapping(proxy)
+            FACTORY_FREE_MODELS = load_factory_free_snapshot(Path(os.environ["QWEN_ROT_FACTORY_FREE_SNAPSHOT"]))
+            FACTORY_HTTPS_PROXY = proxy
+        except ValueError as exc:
+            print(f"Factory free profile refused: {exc}", file=sys.stderr)
+            return 1
     r.set_paths(Path(os.path.expanduser(os.environ.get("QWEN_HOME", "~/.qwen"))))
     srv = ThreadingHTTPServer(("127.0.0.1", PORT), H)
     srv.daemon_threads = True
