@@ -43,6 +43,22 @@ class FactoryDeadlineTests(unittest.TestCase):
         self.assertLessEqual(calls[0], 60)
         self.assertEqual(handler.responses[0][0], 504)
         self.assertIn(b"factory_deadline_exceeded", handler.responses[0][1])
+        self.assertEqual(fp.cooldown, {}, "expired absolute deadline is not a provider failure")
+
+    def test_client_loss_before_upstream_headers_does_not_cool_down_model(self):
+        handler = make_handler(json.dumps(payload()).encode())
+        disconnected = False
+
+        def upstream(_req, **_kwargs):
+            nonlocal disconnected
+            disconnected = True
+            raise ConnectionResetError("client-gone")
+
+        handler._client_gone = lambda: disconnected
+        with patch.object(fp, "_open_upstream", side_effect=upstream):
+            handler.do_POST()
+        self.assertEqual(fp.cooldown, {})
+        self.assertEqual(handler.responses, [])
 
     def test_retry_uses_only_remaining_budget_and_success_keeps_answer(self):
         calls = []
@@ -147,7 +163,7 @@ class SocketDeadlineTests(unittest.TestCase):
                 with fp._Deadline(0.1) as first, self.assertRaises(TimeoutError):
                     fp._resolve("openrouter.ai", 443, first)
                 self.assertTrue(entered.is_set())
-                with fp._Deadline(0.2) as second, self.assertRaisesRegex(OSError, "factory_resolver_busy"):
+                with fp._Deadline(0.2) as second, self.assertRaisesRegex(TimeoutError, "factory_deadline_exceeded"):
                     fp._resolve("openrouter.ai", 443, second)
                 dns.assert_called_once()
             finally:
@@ -156,6 +172,47 @@ class SocketDeadlineTests(unittest.TestCase):
         # Allow the resolver's finally block to release the slot.
         self.assertTrue(fp._FACTORY_RESOLVER_SLOT.acquire(timeout=1))
         fp._FACTORY_RESOLVER_SLOT.release()
+
+    def test_concurrent_dns_waits_for_healthy_resolver_slot(self):
+        entered = threading.Event()
+        release = threading.Event()
+        second_started = threading.Event()
+        results = {}
+        errors = {}
+
+        def lookup(host, _port, **_kwargs):
+            if host == "first.invalid":
+                entered.set()
+                if not release.wait(1):
+                    raise OSError("test release timeout")
+            return [host]
+
+        def run(host, started=None):
+            try:
+                with fp._Deadline(1) as deadline:
+                    if started is not None:
+                        started.set()
+                    results[host] = fp._resolve(host, 443, deadline)
+            except (OSError, RuntimeError) as exc:
+                errors[host] = type(exc).__name__
+
+        with patch.object(fp.socket, "getaddrinfo", side_effect=lookup):
+            first = threading.Thread(target=run, args=("first.invalid",), daemon=True)
+            second = threading.Thread(target=run, args=("second.invalid", second_started), daemon=True)
+            first.start()
+            try:
+                self.assertTrue(entered.wait(0.5))
+                second.start()
+                self.assertTrue(second_started.wait(0.5))
+                second.join(0.05)
+                self.assertTrue(second.is_alive(), "healthy DNS slot must not be refused")
+            finally:
+                release.set()
+                first.join(1)
+                second.join(1)
+        self.assertEqual(errors, {})
+        self.assertEqual(results, {"first.invalid": ["first.invalid"],
+                                   "second.invalid": ["second.invalid"]})
 
     def test_connect_tunnel_header_drip_is_bounded(self):
         listener = socket.socket()

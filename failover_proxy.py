@@ -125,8 +125,9 @@ def _resolve(host, port, deadline):
     # getaddrinfo cannot be cancelled. A bounded wait releases the handler;
     # the daemon resolver can never dispatch a request.
     result = queue.Queue(maxsize=1)
-    if not _FACTORY_RESOLVER_SLOT.acquire(blocking=False):
-        raise OSError("factory_resolver_busy")
+    deadline.check_client()
+    if not _FACTORY_RESOLVER_SLOT.acquire(timeout=deadline.remaining()):
+        raise TimeoutError("factory_deadline_exceeded")
 
     def lookup():
         try:
@@ -137,6 +138,8 @@ def _resolve(host, port, deadline):
             _FACTORY_RESOLVER_SLOT.release()
 
     try:
+        deadline.remaining()
+        deadline.check_client()
         threading.Thread(target=lookup, daemon=True).start()
     except BaseException:
         _FACTORY_RESOLVER_SLOT.release()
@@ -711,6 +714,13 @@ class H(BaseHTTPRequestHandler):
                 log(f"FAIL {model} {e.code} {short(text)} #{rid} -> next")
                 continue
             except Exception as e:  # noqa: BLE001 (timeouts, connection errors)
+                if FACTORY_FREE_MODELS is not None:
+                    # An exhausted local budget or disconnected client is not
+                    # evidence that the upstream model failed.
+                    _remaining()
+                    if self._client_gone():
+                        res["note"] += " client-gone"
+                        return
                 last_code = 504
                 why = f"ttfb>{TTFB:g}s (no headers)" if "timed out" in str(e) else short(str(e), 120)
                 last_body = json.dumps({"error": {"message": f"{model}: {why}"}}).encode()
