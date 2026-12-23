@@ -23,6 +23,7 @@ def payload(model=MODELS[0], **extra):
 def make_handler(body=b"", path="/chat/completions"):
     handler = object.__new__(fp.H)
     handler.path = path
+    handler.requestline = f"POST {path} HTTP/1.1"
     handler.headers = Message()
     handler.headers["Content-Length"] = str(len(body))
     handler.headers["Content-Type"] = "application/json"
@@ -127,6 +128,54 @@ class FactoryFreeProfileTests(unittest.TestCase):
             handler = make_handler(path="/models")
             handler.do_GET()
             self.assertGreaterEqual(handler.responses[0][0], 400)
+
+    def test_strict_parsed_request_rejects_noncanonical_target(self):
+        self.configure()
+        body = json.dumps(payload()).encode()
+        with patch.object(fp, "_open_upstream", return_value=FakeResponse(MODELS[0])) as upstream:
+            for target in ("//chat/completions", "///v1/chat/completions"):
+                with self.subTest(target=target):
+                    handler = make_handler(body)
+                    header = f"Content-Length: {len(body)}\r\nContent-Type: application/json\r\n\r\n"
+                    handler.raw_requestline = f"POST {target} HTTP/1.1\r\n".encode()
+                    handler.rfile = io.BytesIO(header.encode() + body)
+                    self.assertTrue(handler.parse_request())
+                    handler.do_POST()
+                    self.assertEqual(handler.responses[0][0], 400)
+            upstream.assert_not_called()
+
+    def test_strict_upstream_headers_are_only_required_fields(self):
+        self.configure()
+        body = json.dumps(payload()).encode()
+        handler = make_handler(body)
+        handler.headers.replace_header("Content-Type", "text/plain")
+        handler.headers["Authorization"] = "Bearer synthetic"
+        handler.headers["Cookie"] = "local=synthetic"
+        handler.headers["Proxy-Authorization"] = "synthetic"
+        handler.headers["X-Local-Only"] = "synthetic"
+        with patch.object(fp, "_open_upstream", return_value=FakeResponse(MODELS[0])) as upstream:
+            handler.do_POST()
+        req = upstream.call_args.args[0]
+        headers = {key.lower(): value for key, value in req.header_items()}
+        self.assertEqual(headers, {
+            "authorization": "Bearer synthetic", "content-type": "application/json",
+            "accept-encoding": "identity", "content-length": str(len(req.data)),
+        })
+
+    def test_strict_chunked_response_has_single_generated_headers(self):
+        self.configure()
+        handler = make_handler()
+        handler.request_version = "HTTP/1.1"
+        handler.command = "POST"
+        handler.wfile = io.BytesIO()
+        response = FakeResponse(MODELS[0])
+        response.headers.update({"Date": "Wed, 23 Dec 2026 20:00:00 GMT", "Server": "synthetic"})
+        handler._start_chunked(response)
+        raw_head = handler.wfile.getvalue().split(b"\r\n\r\n", 1)[0].lower()
+        self.assertEqual(raw_head.count(b"\r\ndate:"), 1)
+        self.assertEqual(raw_head.count(b"\r\nserver:"), 1)
+        self.assertEqual(raw_head.count(b"\r\ntransfer-encoding: chunked"), 1)
+        self.assertIn(b"\r\ncontent-type: application/json", raw_head)
 
     def test_strict_raw_forward_is_disabled_at_the_boundary(self):
         self.configure()

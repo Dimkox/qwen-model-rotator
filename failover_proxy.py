@@ -504,6 +504,14 @@ class H(BaseHTTPRequestHandler):
         pass
 
     def _headers(self, n: int | None) -> dict:
+        if FACTORY_FREE_MODELS is not None:
+            h = {"Content-Type": "application/json", "Accept-Encoding": "identity"}
+            authorization = self.headers.get("Authorization")
+            if authorization is not None:
+                h["Authorization"] = authorization
+            if n is not None:
+                h["Content-Length"] = str(n)
+            return h
         h = {}
         for k, v in self.headers.items():
             if k.lower() in ("host", "content-length", "accept-encoding", "connection", "transfer-encoding"):
@@ -543,6 +551,8 @@ class H(BaseHTTPRequestHandler):
         self.send_response(resp.status)
         for k, v in resp.headers.items():
             if k.lower() in ("content-length", "transfer-encoding", "connection", "content-encoding"):
+                continue
+            if FACTORY_FREE_MODELS is not None and k.lower() in ("date", "server"):
                 continue
             self.send_header(k, v)
         self.send_header("Transfer-Encoding", "chunked")
@@ -598,7 +608,11 @@ class H(BaseHTTPRequestHandler):
     def do_POST(self):
         global active
         if FACTORY_FREE_MODELS is not None:
-            if self.path not in _FACTORY_ROUTES:
+            # BaseHTTPRequestHandler normalizes a leading double slash in self.path.
+            # Bind to the original parsed request target as well.
+            request_parts = self.requestline.split()
+            if (len(request_parts) != 3 or request_parts[1] not in _FACTORY_ROUTES
+                    or self.path != request_parts[1]):
                 return self._factory_refuse()
             lengths = self.headers.get_all("Content-Length") or []
             if (len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,8}", lengths[0])
