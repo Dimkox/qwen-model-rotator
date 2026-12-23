@@ -1,0 +1,178 @@
+"""Factory strict end-to-end deadline regressions, without provider calls."""
+import http.client
+import json
+import socket
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+from test_factory_free_profile import MODELS, FakeResponse, make_handler, payload
+
+import failover_proxy as fp
+
+
+class FactoryDeadlineTests(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(patch.stopall)
+        patch.object(fp, "FACTORY_FREE_MODELS", MODELS).start()
+        patch.object(fp, "log").start()
+        patch.object(fp, "cooldown", {}).start()
+        self.now = 100.0
+        self.clock = patch.object(fp.time, "monotonic", side_effect=lambda: self.now)
+        self.clock.start()
+
+    def post(self):
+        handler = make_handler(json.dumps(payload()).encode())
+        handler.do_POST()
+        return handler
+
+    def test_expired_first_attempt_does_not_dispatch_second(self):
+        calls = []
+
+        def upstream(req, timeout):
+            calls.append(timeout)
+            self.now += 61
+            raise TimeoutError("slow upstream")
+
+        with patch.object(fp, "_open_upstream", side_effect=upstream):
+            handler = self.post()
+        self.assertEqual(len(calls), 1)
+        self.assertLessEqual(calls[0], 60)
+        self.assertEqual(handler.responses[0][0], 504)
+        self.assertIn(b"factory_deadline_exceeded", handler.responses[0][1])
+
+    def test_retry_uses_only_remaining_budget_and_success_keeps_answer(self):
+        calls = []
+
+        def upstream(req, timeout):
+            calls.append(timeout)
+            if len(calls) == 1:
+                self.now += 45
+                raise TimeoutError("attempt timeout")
+            return FakeResponse(json.loads(req.data)["model"])
+
+        with patch.object(fp, "_open_upstream", side_effect=upstream):
+            handler = self.post()
+        self.assertEqual(calls, [60, 15])
+        self.assertEqual(handler.responses, [(200, b"success")])
+
+    def test_slow_nonstream_drip_cannot_reset_total_budget(self):
+        response = FakeResponse(MODELS[0])
+        chunks = iter([b'{"model":"vendor/a:free",', b'"choices":[', b'{"message":', b'{"content":"ok"}}]}', b""])
+
+        def read(_size):
+            self.now += 16
+            return next(chunks)
+
+        with patch.object(response, "read1", side_effect=read), patch.object(fp, "_open_upstream", return_value=response) as upstream:
+            handler = self.post()
+        upstream.assert_called_once()
+        self.assertEqual(handler.responses[0][0], 504)
+        self.assertIn(b"factory_deadline_exceeded", handler.responses[0][1])
+        self.assertTrue(response.body.closed)
+
+    def test_gone_client_never_dispatches_even_first_attempt(self):
+        handler = make_handler(json.dumps(payload()).encode())
+        handler._client_gone = lambda: True
+        with patch.object(fp, "_open_upstream") as upstream:
+            handler.do_POST()
+        upstream.assert_not_called()
+
+
+class SocketDeadlineTests(unittest.TestCase):
+    def test_stalled_dns_does_not_accumulate_resolver_threads(self):
+        entered = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+
+        def blocked(*_args, **_kwargs):
+            entered.set()
+            release.wait(2)
+            finished.set()
+            return []
+
+        with patch.object(fp.socket, "getaddrinfo", side_effect=blocked) as dns:
+            try:
+                with fp._Deadline(0.1) as first, self.assertRaises(TimeoutError):
+                    fp._resolve("openrouter.ai", 443, first)
+                self.assertTrue(entered.is_set())
+                with fp._Deadline(0.2) as second, self.assertRaisesRegex(OSError, "factory_resolver_busy"):
+                    fp._resolve("openrouter.ai", 443, second)
+                dns.assert_called_once()
+            finally:
+                release.set()
+                finished.wait(1)
+        # Allow the resolver's finally block to release the slot.
+        self.assertTrue(fp._FACTORY_RESOLVER_SLOT.acquire(timeout=1))
+        fp._FACTORY_RESOLVER_SLOT.release()
+
+    def test_connect_tunnel_header_drip_is_bounded(self):
+        listener = socket.socket()
+        self.addCleanup(listener.close)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        stop = threading.Event()
+        observed = []
+
+        def drip():
+            try:
+                peer, _ = listener.accept()
+                with peer:
+                    observed.append(peer.recv(4096))
+                    peer.sendall(b"HTTP/1.1 200 OK\r\nX-Test: ")
+                    while not stop.wait(0.02):
+                        peer.sendall(b"x")
+            except OSError:
+                pass
+
+        worker = threading.Thread(target=drip, daemon=True)
+        worker.start()
+        self.addCleanup(worker.join, 1)
+        self.addCleanup(stop.set)
+        conn = fp._DeadlineHTTPSConnection("127.0.0.1", listener.getsockname()[1], timeout=1)
+        conn.set_tunnel("openrouter.ai", 443)
+        self.addCleanup(conn.close)
+        start = time.monotonic()
+        with fp._Deadline(0.15), self.assertRaises((OSError, http.client.HTTPException)):
+            conn.connect()
+        self.assertLess(time.monotonic() - start, 0.8)
+        self.assertTrue(observed[0].startswith(b"CONNECT openrouter.ai:443"))
+
+    def test_absolute_watchdog_interrupts_slow_header_read(self):
+        # The peer drips bytes within the per-read idle timeout; only the
+        # whole-request watchdog can stop HTTPResponse.begin().
+        peer, client = socket.socketpair()
+        self.addCleanup(peer.close)
+        self.addCleanup(client.close)
+        client.settimeout(1)
+        stop = threading.Event()
+
+        def drip():
+            try:
+                peer.sendall(b"HTTP/1.1 200 OK\r\nX-Test: ")
+                while not stop.wait(0.02):
+                    peer.sendall(b"x")
+            except OSError:
+                pass
+
+        worker = threading.Thread(target=drip, daemon=True)
+        worker.start()
+        self.addCleanup(worker.join, 1)
+        self.addCleanup(stop.set)
+        start = time.monotonic()
+        with fp._Deadline(0.15) as deadline:
+            deadline.track(client)
+            response = http.client.HTTPResponse(client)
+            self.addCleanup(response.close)
+            try:
+                response.begin()
+            except (OSError, http.client.HTTPException):
+                pass
+            with self.assertRaises(TimeoutError):
+                deadline.remaining()
+        self.assertLess(time.monotonic() - start, 0.8)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -16,9 +16,12 @@ cooldown.
 """
 from __future__ import annotations
 
+import contextvars
+import http.client
 import itertools
 import json
 import os
+import queue
 import re
 import select
 import socket
@@ -54,6 +57,138 @@ FACTORY_HTTPS_PROXY: str | None = None
 _FACTORY_APPROVED_PROXY = "http://127.0.0.1:11080"
 _FACTORY_ROUTES = frozenset({"/chat/completions", "/v1/chat/completions"})
 _FACTORY_REQUEST_LIMIT = 4 * 1024 * 1024
+_FACTORY_TOTAL_SECONDS = 60.0
+_FACTORY_DEADLINE = contextvars.ContextVar("factory_deadline", default=None)
+_FACTORY_RESOLVER_SLOT = threading.BoundedSemaphore(1)
+
+
+class _Deadline:
+    # Timer interrupts internal HTTP framing reads that socket timeout alone cannot bound.
+    def __init__(self, seconds, client_gone=None):
+        self.client_gone = client_gone
+        self.end = time.monotonic() + seconds
+        self.lock = threading.Lock()
+        self.sock = None
+        self.expired = False
+        self.timer = threading.Timer(seconds, self.abort)
+        self.timer.daemon = True
+
+    def __enter__(self):
+        self.timer.start()
+        self.token = _FACTORY_DEADLINE.set(self)
+        return self
+
+    def __exit__(self, *_args):
+        self.timer.cancel()
+        with self.lock:
+            self.sock = None
+        _FACTORY_DEADLINE.reset(self.token)
+
+    def remaining(self, cap=float("inf")):
+        left = self.end - time.monotonic()
+        if self.expired or left <= 0:
+            raise TimeoutError("factory_deadline_exceeded")
+        return min(cap, left)
+
+    def check_client(self):
+        if self.client_gone is not None and self.client_gone():
+            raise ConnectionResetError("client-gone")
+
+    def track(self, sock):
+        with self.lock:
+            self.sock = sock
+            try:
+                self.remaining()
+            except TimeoutError:
+                self._shutdown()
+                raise
+
+    def _shutdown(self):
+        if self.sock is not None:
+            try:
+                self.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def abort(self):
+        with self.lock:
+            self.expired = True
+            self._shutdown()
+
+
+def _remaining(cap=float("inf")):
+    deadline = _FACTORY_DEADLINE.get()
+    return deadline.remaining(cap) if deadline is not None else cap
+
+
+def _resolve(host, port, deadline):
+    # getaddrinfo cannot be cancelled. A bounded wait releases the handler;
+    # the daemon resolver can never dispatch a request.
+    result = queue.Queue(maxsize=1)
+    if not _FACTORY_RESOLVER_SLOT.acquire(blocking=False):
+        raise OSError("factory_resolver_busy")
+
+    def lookup():
+        try:
+            result.put(socket.getaddrinfo(host, port, type=socket.SOCK_STREAM))
+        except OSError as exc:
+            result.put(exc)
+        finally:
+            _FACTORY_RESOLVER_SLOT.release()
+
+    try:
+        threading.Thread(target=lookup, daemon=True).start()
+    except BaseException:
+        _FACTORY_RESOLVER_SLOT.release()
+        raise
+    try:
+        addresses = result.get(timeout=deadline.remaining())
+    except queue.Empty as exc:
+        raise TimeoutError("factory_deadline_exceeded") from exc
+    if isinstance(addresses, OSError):
+        raise addresses
+    return addresses
+
+
+class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self):
+        deadline = _FACTORY_DEADLINE.get()
+        error = OSError("no upstream address")
+        for family, socktype, proto, _, address in _resolve(self.host, self.port, deadline):
+            deadline.check_client()
+            sock = socket.socket(family, socktype, proto)
+            try:
+                deadline.track(sock)
+                sock.settimeout(deadline.remaining(self.timeout))
+                sock.connect(address)
+                self.sock = sock
+                break
+            except OSError as exc:
+                error = exc
+                sock.close()
+        else:
+            raise error
+        try:
+            if self._tunnel_host:
+                self.sock.settimeout(deadline.remaining(self.timeout))
+                self._tunnel()
+            host = self._tunnel_host or self.host
+            self.sock = self._context.wrap_socket(self.sock, server_hostname=host,
+                                                  do_handshake_on_connect=False)
+            deadline.track(self.sock)
+            self.sock.settimeout(deadline.remaining(self.timeout))
+            self.sock.do_handshake()
+            deadline.check_client()
+            self.sock.settimeout(deadline.remaining(self.timeout))
+        except BaseException:
+            self.close()
+            raise
+
+
+class _DeadlineHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_DeadlineHTTPSConnection, req, context=self._context)
+
 
 
 def load_factory_free_snapshot(path: Path) -> tuple[str, ...]:
@@ -150,8 +285,10 @@ def _open_upstream(req, *, timeout):
         # Preserve existing authorization, but never follow a strict inference
         # request to another URL or inherit an unrelated proxy environment.
         proxies = _factory_proxy_mapping(FACTORY_HTTPS_PROXY)
-        return urllib.request.build_opener(urllib.request.ProxyHandler(proxies), _NoRedirect()).open(
-            req, timeout=timeout)
+        handlers = [urllib.request.ProxyHandler(proxies), _NoRedirect()]
+        if _FACTORY_DEADLINE.get() is not None:
+            handlers.append(_DeadlineHTTPSHandler())
+        return urllib.request.build_opener(*handlers).open(req, timeout=_remaining(timeout))
     return urllib.request.urlopen(req, timeout=timeout)
 
 
@@ -392,6 +529,9 @@ class H(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _start_chunked(self, resp) -> None:
+        if _FACTORY_DEADLINE.get() is not None:
+            self.connection.settimeout(_remaining(IDLE))
+            self._factory_response_started = True
         self.send_response(resp.status)
         for k, v in resp.headers.items():
             if k.lower() in ("content-length", "transfer-encoding", "connection", "content-encoding"):
@@ -402,10 +542,14 @@ class H(BaseHTTPRequestHandler):
 
     def _chunk(self, data: bytes) -> None:
         if data:
+            if _FACTORY_DEADLINE.get() is not None:
+                self.connection.settimeout(_remaining(IDLE))
             self.wfile.write(f"{len(data):X}\r\n".encode() + data + b"\r\n")
             self.wfile.flush()
 
     def _end_chunked(self) -> None:
+        if _FACTORY_DEADLINE.get() is not None:
+            self.connection.settimeout(_remaining(IDLE))
         self.wfile.write(b"0\r\n\r\n")
         self.wfile.flush()
 
@@ -478,7 +622,22 @@ class H(BaseHTTPRequestHandler):
             msgs = payload.get("messages")
             log(f"REQ #{rid} {payload['model']} msgs={len(msgs) if isinstance(msgs, list) else '-'} "
                 f"{len(raw) // 1024}KB stream={int(bool(payload.get('stream')))} active={active}")
-            self._failover(rid, payload, res, t0)
+            if FACTORY_FREE_MODELS is None:
+                self._failover(rid, payload, res, t0)
+            else:
+                self._factory_response_started = False
+                with _Deadline(_FACTORY_TOTAL_SECONDS, self._client_gone):
+                    try:
+                        self._failover(rid, payload, res, t0)
+                    except TimeoutError:
+                        res.update(status=504, note=" factory_deadline_exceeded")
+                        self.close_connection = True
+                        if not self._factory_response_started:
+                            # A local 504 may be sent after the upstream budget
+                            # expires, but a blocked client cannot hold the slot.
+                            if hasattr(self, "connection"):
+                                self.connection.settimeout(0.1)
+                            self._send_error_body(504, b'{"error":{"code":"factory_deadline_exceeded"}}')
         except (BrokenPipeError, ConnectionResetError):
             res["note"] += " client-gone"
         finally:
@@ -492,17 +651,29 @@ class H(BaseHTTPRequestHandler):
         asked = payload["model"]
         last_code, last_body = 502, b'{"error":{"message":"no model answered"}}'
         for model in candidates(asked):
-            if res["fails"] and self._client_gone():
+            if (res["fails"] or FACTORY_FREE_MODELS is not None) and self._client_gone():
                 res["note"] += " client-gone"
                 return
+            timeout = _remaining(TTFB)
             payload["model"] = model
             body = json.dumps(payload).encode()
             req = urllib.request.Request(self._url(), data=body, headers=self._headers(len(body)), method="POST")
             t_try = time.monotonic()
             try:
-                resp = _open_upstream(req, timeout=TTFB)
+                resp = _open_upstream(req, timeout=timeout)
             except urllib.error.HTTPError as e:
-                last_code, last_body = e.code, e.read()
+                if FACTORY_FREE_MODELS is not None:
+                    with e:
+                        try:
+                            _set_timeout(e.fp, _remaining(TTFB))
+                            last_body = e.read()
+                        except (OSError, http.client.HTTPException):
+                            _remaining()
+                            raise
+                        _remaining()
+                    last_code = e.code
+                else:
+                    last_code, last_body = e.code, e.read()
                 text = last_body.decode("utf-8", "replace")
                 if any(m.lower() in text.lower() for m in FATAL_MARKERS) or e.code in (401, 402):
                     log(f"FATAL {model} {e.code} {short(text, 200)} #{rid}")
@@ -524,6 +695,11 @@ class H(BaseHTTPRequestHandler):
                 continue
             # headers are in; wait for the first real content (keepalives, role-only
             # deltas do not count) and look for errors reported inside a 200 body
+            try:
+                _remaining()
+            except TimeoutError:
+                resp.close()
+                raise
             ct = (resp.headers.get("Content-Type") or "").lower()
             sse = "event-stream" in ct or (bool(payload.get("stream")) and "json" not in ct)
             scan = StreamScan(sse, chat="completions" in self.path)
@@ -537,8 +713,9 @@ class H(BaseHTTPRequestHandler):
                         if left <= 0:
                             err = f"ttfb>{TTFB:g}s"
                             break
-                    _set_timeout(resp, left)
+                    _set_timeout(resp, _remaining(left))
                     chunk = resp.read1(65536)
+                    _remaining()
                     if not chunk:
                         eof = True
                         scan.finish()
@@ -551,6 +728,11 @@ class H(BaseHTTPRequestHandler):
                         return
             except Exception as e:  # noqa: BLE001
                 err = f"ttfb>{TTFB:g}s" if isinstance(e, TimeoutError) else short(str(e) or type(e).__name__, 120)
+            try:
+                _remaining()
+            except TimeoutError:
+                resp.close()
+                raise
             if not err and scan.error:
                 resp.close()
                 msg, code = scan.error
@@ -581,6 +763,7 @@ class H(BaseHTTPRequestHandler):
             with resp:
                 self._relay(rid, model, resp, buf, eof, scan, res)
             return
+        _remaining()
         res["status"] = last_code
         self._send_error_body(last_code, last_body)
 
@@ -610,9 +793,10 @@ class H(BaseHTTPRequestHandler):
             if left <= 0:
                 problem = f"idle>{IDLE:g}s"
                 break
-            _set_timeout(resp, left)
             try:
+                _set_timeout(resp, _remaining(left))
                 chunk = resp.read1(65536)
+                _remaining()
             except Exception as e:  # noqa: BLE001
                 problem = f"idle>{IDLE:g}s" if isinstance(e, TimeoutError) else short(str(e) or type(e).__name__, 120)
                 break

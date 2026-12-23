@@ -74,7 +74,16 @@ or enable the strict profile for a legacy client whose fixed requested ID is
 absent from the snapshot. No additional key, paid fallback, or alternate
 upstream is required.
 
-Tests: `python3 -m pytest -q` (fake upstream, no network).
+The dedicated strict Factory request has a single 60-second monotonic
+upstream budget across all candidates, connection/TLS negotiation, response
+headers and body. A slow drip cannot extend the budget. No new candidate is
+attempted after expiry or client disconnect. A DNS lookup that outlives the
+budget occupies at most one resolver slot; subsequent lookups fail closed until
+it returns. A pre-response deadline returns HTTP 504 with
+`factory_deadline_exceeded`; a started stream is terminated, never retried.
+Ordinary Qwen TTFB/IDLE settings are unchanged.
+
+Tests: `python3 -m pytest -q` (fake upstream and local loopback; no provider calls).
 
 ## Logs
 

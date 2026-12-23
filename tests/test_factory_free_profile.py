@@ -245,8 +245,9 @@ class FactoryFreeProfileTests(unittest.TestCase):
             return FakeResponse(request["model"])
 
         with patch.object(fp, "_open_upstream", side_effect=fake_open), \
-                patch.object(fp.threading, "Thread", side_effect=AssertionError("unexpected settings switch")):
+                patch.object(fp, "switch_to") as switch:
             handler = self.post(payload(MODELS[-1]))
+        switch.assert_not_called()
         self.assertEqual(self.calls, list(MODELS[:2]))
         self.assertEqual(handler.responses, [(200, b"success")])
 
