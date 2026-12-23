@@ -70,6 +70,7 @@ class _Deadline:
         self.lock = threading.Lock()
         self.sock = None
         self.expired = False
+        self.upstream_connected = False
         self.timer = threading.Timer(seconds, self.abort)
         self.timer.daemon = True
 
@@ -181,6 +182,7 @@ class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
             deadline.track(self.sock)
             self.sock.settimeout(deadline.remaining(self.timeout))
             self.sock.do_handshake()
+            deadline.upstream_connected = True
             deadline.check_client()
             self.sock.settimeout(deadline.remaining(self.timeout))
         except BaseException:
@@ -675,6 +677,18 @@ class H(BaseHTTPRequestHandler):
             log(f"END #{rid} {res['status']} {res['model']} {time.monotonic() - t0:.1f}s{ttfb} "
                 f"fails={res['fails']}{res['note']}")
 
+    def _remaining_for_model(self, model, rid, res, *, headers_received=False):
+        try:
+            _remaining()
+        except TimeoutError:
+            deadline = _FACTORY_DEADLINE.get()
+            if (deadline is not None and (deadline.upstream_connected or headers_received)
+                    and not self._client_gone()):
+                cooldown[model] = time.time() + COOLDOWN
+                res["fails"] += 1
+                log(f"FAIL {model} factory deadline after upstream connection #{rid}")
+            raise
+
     def _failover(self, rid: int, payload: dict, res: dict, t0: float) -> None:
         asked = payload["model"]
         last_code, last_body = 502, b'{"error":{"message":"no model answered"}}'
@@ -687,6 +701,9 @@ class H(BaseHTTPRequestHandler):
             body = json.dumps(payload).encode()
             req = urllib.request.Request(self._url(), data=body, headers=self._headers(len(body)), method="POST")
             t_try = time.monotonic()
+            deadline = _FACTORY_DEADLINE.get()
+            if deadline is not None:
+                deadline.upstream_connected = False
             try:
                 resp = _open_upstream(req, timeout=timeout)
             except urllib.error.HTTPError as e:
@@ -715,12 +732,12 @@ class H(BaseHTTPRequestHandler):
                 continue
             except Exception as e:  # noqa: BLE001 (timeouts, connection errors)
                 if FACTORY_FREE_MODELS is not None:
-                    # An exhausted local budget or disconnected client is not
-                    # evidence that the upstream model failed.
-                    _remaining()
+                    # DNS/connect or client loss is not a model failure; a
+                    # silent established upstream is, even at the total deadline.
                     if self._client_gone():
                         res["note"] += " client-gone"
                         return
+                    self._remaining_for_model(model, rid, res)
                 last_code = 504
                 why = f"ttfb>{TTFB:g}s (no headers)" if "timed out" in str(e) else short(str(e), 120)
                 last_body = json.dumps({"error": {"message": f"{model}: {why}"}}).encode()
@@ -731,7 +748,7 @@ class H(BaseHTTPRequestHandler):
             # headers are in; wait for the first real content (keepalives, role-only
             # deltas do not count) and look for errors reported inside a 200 body
             try:
-                _remaining()
+                self._remaining_for_model(model, rid, res, headers_received=True)
             except TimeoutError:
                 resp.close()
                 raise
@@ -764,7 +781,7 @@ class H(BaseHTTPRequestHandler):
             except Exception as e:  # noqa: BLE001
                 err = f"ttfb>{TTFB:g}s" if isinstance(e, TimeoutError) else short(str(e) or type(e).__name__, 120)
             try:
-                _remaining()
+                self._remaining_for_model(model, rid, res, headers_received=True)
             except TimeoutError:
                 resp.close()
                 raise

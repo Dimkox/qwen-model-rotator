@@ -45,6 +45,41 @@ class FactoryDeadlineTests(unittest.TestCase):
         self.assertIn(b"factory_deadline_exceeded", handler.responses[0][1])
         self.assertEqual(fp.cooldown, {}, "expired absolute deadline is not a provider failure")
 
+    def test_connected_model_silent_until_deadline_cools_down_for_next_request(self):
+        calls = []
+
+        def upstream(req, **_kwargs):
+            model = json.loads(req.data)["model"]
+            calls.append(model)
+            if model == MODELS[0]:
+                fp._FACTORY_DEADLINE.get().upstream_connected = True
+                self.now += 61
+                raise TimeoutError("slow upstream")
+            return FakeResponse(model)
+
+        with patch.object(fp, "_open_upstream", side_effect=upstream):
+            self.assertEqual(self.post().responses[0][0], 504)
+            self.assertEqual(self.post().responses, [(200, b"success")])
+        self.assertEqual(calls, [MODELS[0], MODELS[1]])
+
+    def test_model_silent_after_headers_cools_down_for_next_request(self):
+        calls = []
+        slow = FakeResponse(MODELS[0])
+
+        def read(_size):
+            self.now += 61
+            raise TimeoutError("body stalled")
+
+        def upstream(req, **_kwargs):
+            model = json.loads(req.data)["model"]
+            calls.append(model)
+            return slow if model == MODELS[0] else FakeResponse(model)
+
+        with patch.object(slow, "read1", side_effect=read), patch.object(fp, "_open_upstream", side_effect=upstream):
+            self.assertEqual(self.post().responses[0][0], 504)
+            self.assertEqual(self.post().responses, [(200, b"success")])
+        self.assertEqual(calls, [MODELS[0], MODELS[1]])
+
     def test_client_loss_before_upstream_headers_does_not_cool_down_model(self):
         handler = make_handler(json.dumps(payload()).encode())
         disconnected = False
@@ -53,6 +88,23 @@ class FactoryDeadlineTests(unittest.TestCase):
             nonlocal disconnected
             disconnected = True
             raise ConnectionResetError("client-gone")
+
+        handler._client_gone = lambda: disconnected
+        with patch.object(fp, "_open_upstream", side_effect=upstream):
+            handler.do_POST()
+        self.assertEqual(fp.cooldown, {})
+        self.assertEqual(handler.responses, [])
+
+    def test_client_loss_after_connect_at_deadline_does_not_cool_down(self):
+        handler = make_handler(json.dumps(payload()).encode())
+        disconnected = False
+
+        def upstream(_req, **_kwargs):
+            nonlocal disconnected
+            fp._FACTORY_DEADLINE.get().upstream_connected = True
+            disconnected = True
+            self.now += 61
+            raise TimeoutError("slow upstream")
 
         handler._client_gone = lambda: disconnected
         with patch.object(fp, "_open_upstream", side_effect=upstream):
