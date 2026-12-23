@@ -662,7 +662,7 @@ class H(BaseHTTPRequestHandler):
                             with _Deadline(0.1):
                                 self._send_error_body(504, b'{"error":{"code":"factory_deadline_exceeded"}}')
                         except TimeoutError:
-                            pass
+                            res["note"] += " local-504-timeout"
         except (BrokenPipeError, ConnectionResetError):
             res["note"] += " client-gone"
         finally:
