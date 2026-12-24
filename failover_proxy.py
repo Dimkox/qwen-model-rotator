@@ -53,6 +53,8 @@ cooldown: dict[str, float] = {}
 _ids = itertools.count(1)
 active = 0  # requests in flight (visible in logs, checked by tests for stuck threads)
 FACTORY_FREE_MODELS: tuple[str, ...] | None = None
+FACTORY_PACKET_SELECTOR = False
+_FACTORY_PACKET_NOMINAL = "recursive/flint-v1.1:free"
 FACTORY_HTTPS_PROXY: str | None = None
 _FACTORY_APPROVED_PROXY = "http://127.0.0.1:11080"
 _FACTORY_ROUTES = frozenset({"/chat/completions", "/v1/chat/completions"})
@@ -235,6 +237,13 @@ def load_factory_free_snapshot(path: Path) -> tuple[str, ...]:
     return names
 
 
+def _factory_requested_model(asked: object) -> bool:
+    """The one opt-in logical selector does not alter the qualified upstream list."""
+    return (FACTORY_FREE_MODELS is not None and canonical_free(asked)
+            and (asked in FACTORY_FREE_MODELS or
+                 (FACTORY_PACKET_SELECTOR and asked == _FACTORY_PACKET_NOMINAL)))
+
+
 def _factory_payload(raw: bytes) -> dict:
     def pairs(items):
         result = {}
@@ -252,7 +261,7 @@ def _factory_payload(raw: bytes) -> dict:
     # Alternate model arrays, routing overrides, plugins and tools are not in
     # this closed profile and must never reach OpenRouter.
     if (type(payload) is not dict or set(payload) - {"model", "stream", "messages", "max_tokens"}
-            or not canonical_free(payload.get("model")) or payload["model"] not in FACTORY_FREE_MODELS
+            or not _factory_requested_model(payload.get("model"))
             or type(payload.get("stream", False)) is not bool):
         raise ValueError("Factory profile rejected")
     messages = payload.get("messages")
@@ -319,7 +328,7 @@ def candidates(asked: str) -> list[str]:
     model that is not in models.txt is tried only after the whole list."""
     order = models()
     if FACTORY_FREE_MODELS is not None:
-        if not canonical_free(asked) or asked not in FACTORY_FREE_MODELS:
+        if not _factory_requested_model(asked):
             return []
     elif asked and asked not in order:
         order = order + [asked]
@@ -897,7 +906,12 @@ class H(BaseHTTPRequestHandler):
 
 
 def main() -> int:
-    global FACTORY_FREE_MODELS, FACTORY_HTTPS_PROXY
+    global FACTORY_FREE_MODELS, FACTORY_HTTPS_PROXY, FACTORY_PACKET_SELECTOR
+    selector = os.environ.get("QWEN_ROT_FACTORY_PACKET_SELECTOR")
+    if selector is not None and (selector != "1" or "QWEN_ROT_FACTORY_FREE_SNAPSHOT" not in os.environ):
+        print("Factory packet selector requires strict Factory profile", file=sys.stderr)
+        return 1
+    FACTORY_PACKET_SELECTOR = selector == "1"
     if "QWEN_ROT_FACTORY_FREE_SNAPSHOT" in os.environ:
         try:
             if UPSTREAM.rstrip("/") != "https://openrouter.ai/api/v1":
