@@ -495,7 +495,9 @@ def test_error_after_content_passed_through_and_cooled_down(env):
     assert up.posts() == ["vendor/a:free"]                                        # no failover possible
     assert fp.cooldown.get("vendor/a:free", 0) > time.time()
     assert "[proxy] MIDERR vendor/a:free 502" in log.read_text()
-    assert wait_for(lambda: "miderr" in [l for l in log.read_text().splitlines() if "END #" in l][-1])
+    assert wait_for(lambda: "miderr" in next(
+        (line for line in reversed(log.read_text().splitlines()) if "END #" in line), ""
+    ))
 
 
 def test_reasoning_or_tool_call_delta_counts_as_content(env):
