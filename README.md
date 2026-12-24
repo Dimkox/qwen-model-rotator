@@ -94,3 +94,15 @@ writes from different processes are serialized with flock.
     python3 rotate.py log                         # last 50 lines, both sources
     python3 rotate.py log --source proxy          # only proxy lines
     python3 rotate.py log --source rotator -n 0   # all rotator lines, across rotated files
+
+### Factory packet selector (disabled by default)
+
+The strict Factory profile can optionally accept the existing packet writer's
+logical request selector, `recursive/flint-v1.1:free`, by setting
+`QWEN_ROT_FACTORY_PACKET_SELECTOR=1` together with the qualified free snapshot.
+This only admits the logical request: every upstream attempt still uses an ID
+from the immutable qualified snapshot. An unqualified ID, including the nominal
+selector when absent from the snapshot, is never added or sent to OpenRouter.
+All other unqualified selectors remain rejected. The response identity is not
+rewritten. This opt-in is not a pricing or usage attestation; do not activate
+it in Factory until the actual-model accounting path is separately qualified.

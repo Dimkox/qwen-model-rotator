@@ -70,6 +70,7 @@ class FactoryFreeProfileTests(unittest.TestCase):
         patch.object(fp, "log").start()
         patch.object(fp, "cooldown", {}).start()
         patch.object(fp, "UPSTREAM", "https://openrouter.ai/api/v1").start()
+        patch.object(fp, "FACTORY_PACKET_SELECTOR", False).start()
 
     def configure(self):
         snapshot = fp.load_factory_free_snapshot(self.snapshot)
@@ -118,6 +119,42 @@ class FactoryFreeProfileTests(unittest.TestCase):
                 with self.subTest(body=body):
                     handler = self.post(body)
                     self.assertGreaterEqual(handler.responses[0][0], 400)
+
+    def test_exact_packet_selector_opt_in_never_dispatches_unqualified_alias(self):
+        nominal = "recursive/flint-v1.1:free"
+        self.configure()
+        with patch.object(fp, "_open_upstream", side_effect=AssertionError("unexpected upstream")):
+            self.assertEqual(self.post(payload(nominal)).responses[0][0], 400)
+        seen = []
+        def fake_open(req, timeout):
+            model = json.loads(req.data)["model"]
+            seen.append(model)
+            if len(seen) == 1:
+                raise urllib.error.HTTPError(req.full_url, 429, "rate", {}, io.BytesIO(b"rate"))
+            return FakeResponse(model)
+        with patch.object(fp, "FACTORY_PACKET_SELECTOR", True, create=True), patch.object(fp, "_open_upstream", side_effect=fake_open):
+            handler = self.post(payload(nominal))
+            self.assertEqual(handler.responses, [(200, b"success")])
+            self.assertEqual(seen, list(MODELS[:2]))
+            self.assertNotIn(nominal, seen)
+            self.assertEqual(self.post(payload("vendor/unqualified:free")).responses[0][0], 400)
+            self.assertEqual(seen, list(MODELS[:2]))
+
+    def test_packet_selector_refuses_without_strict_snapshot(self):
+        with patch.dict("os.environ", {"QWEN_ROT_FACTORY_PACKET_SELECTOR": "1"}, clear=True), patch.object(fp, "ThreadingHTTPServer") as server:
+            self.assertEqual(fp.main(), 1)
+            server.assert_not_called()
+
+    def test_packet_selector_startup_refuses_invalid_mode_and_loads_exact_opt_in(self):
+        base = {"QWEN_ROT_FACTORY_FREE_SNAPSHOT": str(self.snapshot)}
+        with patch.object(fp, "ThreadingHTTPServer") as server:
+            with patch.dict("os.environ", dict(base, QWEN_ROT_FACTORY_PACKET_SELECTOR="true"), clear=True):
+                self.assertEqual(fp.main(), 1)
+                server.assert_not_called()
+            with patch.dict("os.environ", dict(base, QWEN_ROT_FACTORY_PACKET_SELECTOR="1"), clear=True), patch.object(fp.r, "set_paths"), patch.object(fp, "FACTORY_FREE_MODELS", None), patch.object(fp, "FACTORY_HTTPS_PROXY", None):
+                self.assertEqual(fp.main(), 0)
+                self.assertTrue(fp.FACTORY_PACKET_SELECTOR)
+                self.assertEqual(fp.FACTORY_FREE_MODELS, MODELS)
 
     def test_strict_routes_refuse_get_and_nonchat_before_dispatch(self):
         self.configure()
