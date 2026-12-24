@@ -7,7 +7,7 @@ import unittest
 import urllib.error
 from email.message import Message
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import failover_proxy as fp
 import sync_free_models as sync
@@ -28,6 +28,8 @@ def make_handler(body=b"", path="/chat/completions"):
     handler.headers["Content-Length"] = str(len(body))
     handler.headers["Content-Type"] = "application/json"
     handler.rfile = io.BytesIO(body)
+    handler.connection = Mock()
+    handler.connection.gettimeout.return_value = None
     handler.responses = []
     handler._send_error_body = lambda code, body, headers=None: handler.responses.append((code, body))
     handler._client_gone = lambda: False

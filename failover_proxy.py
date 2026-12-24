@@ -667,6 +667,7 @@ class H(BaseHTTPRequestHandler):
                 self._failover(rid, payload, res, t0)
             else:
                 self._factory_response_started = False
+                original_timeout = self.connection.gettimeout()
                 try:
                     with _Deadline(_FACTORY_TOTAL_SECONDS, self._client_gone):
                         self._failover(rid, payload, res, t0)
@@ -682,6 +683,11 @@ class H(BaseHTTPRequestHandler):
                                 self._send_error_body(504, b'{"error":{"code":"factory_deadline_exceeded"}}')
                         except TimeoutError:
                             res["note"] += " local-504-timeout"
+                finally:
+                    try:
+                        self.connection.settimeout(original_timeout)
+                    except OSError:
+                        self.close_connection = True
         except (BrokenPipeError, ConnectionResetError):
             res["note"] += " client-gone"
         finally:
@@ -727,9 +733,15 @@ class H(BaseHTTPRequestHandler):
                             _set_timeout(e.fp, _remaining(TTFB))
                             last_body = e.read()
                         except (OSError, http.client.HTTPException):
-                            _remaining()
+                            if e.code in RETRY_CODES:
+                                self._remaining_for_model(model, rid, res, headers_received=True)
+                            else:
+                                _remaining()
                             raise
-                        _remaining()
+                        if e.code in RETRY_CODES:
+                            self._remaining_for_model(model, rid, res, headers_received=True)
+                        else:
+                            _remaining()
                     last_code = e.code
                 else:
                     last_code, last_body = e.code, e.read()
