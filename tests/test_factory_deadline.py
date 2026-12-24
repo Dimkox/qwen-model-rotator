@@ -80,6 +80,69 @@ class FactoryDeadlineTests(unittest.TestCase):
             self.assertEqual(self.post().responses, [(200, b"success")])
         self.assertEqual(calls, [MODELS[0], MODELS[1]])
 
+    def test_retryable_error_body_deadline_cools_model_for_next_request(self):
+        calls = []
+        test = self
+
+        class SlowErrorBody(io.BytesIO):
+            def read(self, *args):
+                test.now += 61
+                return super().read(*args)
+
+        def upstream(req, **_kwargs):
+            model = json.loads(req.data)["model"]
+            calls.append(model)
+            if model == MODELS[0]:
+                raise urllib.error.HTTPError(req.full_url, 429, "slow error",
+                                             {}, SlowErrorBody(b"retry"))
+            return FakeResponse(model)
+
+        with patch.object(fp, "_open_upstream", side_effect=upstream):
+            self.assertEqual(self.post().responses[0][0], 504)
+            self.assertEqual(self.post().responses, [(200, b"success")])
+        self.assertEqual(calls, [MODELS[0], MODELS[1]])
+
+    def test_error_body_deadline_after_client_loss_does_not_cool_model(self):
+        handler = make_handler(json.dumps(payload()).encode())
+        disconnected = False
+        test = self
+
+        class SlowErrorBody(io.BytesIO):
+            def read(self, *args):
+                nonlocal disconnected
+                disconnected = True
+                test.now += 61
+                return super().read(*args)
+
+        handler._client_gone = lambda: disconnected
+        error = urllib.error.HTTPError("https://example.invalid", 429, "slow error",
+                                       {}, SlowErrorBody(b"retry"))
+        with patch.object(fp, "_open_upstream", side_effect=error):
+            handler.do_POST()
+        self.assertEqual(fp.cooldown, {})
+
+    def test_strict_request_restores_original_client_socket_timeout(self):
+        peer, connection = socket.socketpair()
+        self.addCleanup(peer.close)
+        self.addCleanup(connection.close)
+        connection.settimeout(4.0)
+        handler = make_handler(json.dumps(payload()).encode())
+        handler.connection = connection
+
+        def upstream(req, **_kwargs):
+            self.now += 59.85
+            return FakeResponse(json.loads(req.data)["model"])
+
+        def relay(*_args):
+            connection.settimeout(fp._remaining())
+            handler.responses.append((200, b"success"))
+
+        handler._relay = relay
+        with patch.object(fp, "_open_upstream", side_effect=upstream):
+            handler.do_POST()
+        self.assertEqual(handler.responses, [(200, b"success")])
+        self.assertEqual(connection.gettimeout(), 4.0)
+
     def test_client_loss_before_upstream_headers_does_not_cool_down_model(self):
         handler = make_handler(json.dumps(payload()).encode())
         disconnected = False
