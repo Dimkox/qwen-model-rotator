@@ -60,7 +60,8 @@ FACTORY_HTTPS_PROXY: str | None = None
 _FACTORY_APPROVED_PROXY = "http://127.0.0.1:11080"
 _FACTORY_ROUTES = frozenset({"/chat/completions", "/v1/chat/completions"})
 _FACTORY_REQUEST_LIMIT = 4 * 1024 * 1024
-_FACTORY_TOTAL_SECONDS = 60.0
+_FACTORY_DEFAULT_TOTAL_SECONDS = 60.0
+_FACTORY_TOTAL_SECONDS = _FACTORY_DEFAULT_TOTAL_SECONDS
 _FACTORY_DEADLINE = contextvars.ContextVar("factory_deadline", default=None)
 _FACTORY_RESOLVER_SLOT = threading.BoundedSemaphore(1)
 
@@ -912,6 +913,16 @@ class H(BaseHTTPRequestHandler):
 
 def main() -> int:
     global FACTORY_FREE_MODELS, FACTORY_HTTPS_PROXY, FACTORY_PACKET_SELECTOR, FACTORY_NATIVE_EXACT
+    global _FACTORY_TOTAL_SECONDS
+    total = os.environ.get("QWEN_ROT_FACTORY_TOTAL_SECONDS")
+    _FACTORY_TOTAL_SECONDS = _FACTORY_DEFAULT_TOTAL_SECONDS
+    if total is not None:
+        if ("QWEN_ROT_FACTORY_FREE_SNAPSHOT" not in os.environ
+                or re.fullmatch(r"[0-9]{2,3}", total) is None
+                or not 60 <= int(total) <= 240):
+            print("Factory total deadline requires strict profile and 60..240 seconds", file=sys.stderr)
+            return 1
+        _FACTORY_TOTAL_SECONDS = float(total)
     exact = os.environ.get("QWEN_ROT_FACTORY_NATIVE_EXACT")
     if exact is not None and (exact != "1" or "QWEN_ROT_FACTORY_FREE_SNAPSHOT" not in os.environ):
         print("Factory native exact mode requires strict Factory profile", file=sys.stderr)
