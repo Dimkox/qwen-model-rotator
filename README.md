@@ -74,13 +74,18 @@ or enable the strict profile for a legacy client whose fixed requested ID is
 absent from the snapshot. No additional key, paid fallback, or alternate
 upstream is required.
 
-The dedicated strict Factory request has a single 60-second monotonic
-upstream budget across all candidates, connection/TLS negotiation, response
-headers and body. A slow drip cannot extend the budget. No new candidate is
+The dedicated strict Factory request has a single adaptive monotonic
+upstream budget: 300 seconds for up to 32 KiB of admitted request bytes,
+plus 30 seconds for each additional started 32 KiB, capped at 540 seconds.
+The strict-only `QWEN_ROT_FACTORY_TOTAL_SECONDS` setting optionally lowers
+the ceiling to an integer in 300..540 (default 540). The budget applies
+across all candidates, connection/TLS negotiation, response headers and body. A slow drip cannot extend the budget. No new candidate is
 attempted after expiry or client disconnect. A DNS lookup that outlives the
 budget occupies at most one resolver slot; subsequent lookups fail closed until
 it returns. A pre-response deadline returns HTTP 504 with
 `factory_deadline_exceeded`; a started stream is terminated, never retried.
+Strict non-streaming generation can use the remaining budget for its first
+response; streaming retains its existing TTFB and IDLE caps.
 Ordinary Qwen TTFB/IDLE settings are unchanged.
 
 Tests: `python3 -m pytest -q` (fake upstream and local loopback; no provider calls).

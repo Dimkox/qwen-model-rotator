@@ -60,7 +60,7 @@ FACTORY_HTTPS_PROXY: str | None = None
 _FACTORY_APPROVED_PROXY = "http://127.0.0.1:11080"
 _FACTORY_ROUTES = frozenset({"/chat/completions", "/v1/chat/completions"})
 _FACTORY_REQUEST_LIMIT = 4 * 1024 * 1024
-_FACTORY_DEFAULT_TOTAL_SECONDS = 60.0
+_FACTORY_DEFAULT_TOTAL_SECONDS = 540.0
 _FACTORY_TOTAL_SECONDS = _FACTORY_DEFAULT_TOTAL_SECONDS
 _FACTORY_DEADLINE = contextvars.ContextVar("factory_deadline", default=None)
 _FACTORY_RESOLVER_SLOT = threading.BoundedSemaphore(1)
@@ -119,6 +119,11 @@ class _Deadline:
         with self.lock:
             self.expired = True
             self._shutdown()
+
+
+def _factory_total_seconds(body_bytes: int) -> float:
+    """One bounded total budget based on the exact admitted request size."""
+    return min(_FACTORY_TOTAL_SECONDS, 300 + 30 * ((max(1, body_bytes) - 1) // 32768))
 
 
 def _remaining(cap=float("inf")):
@@ -670,7 +675,7 @@ class H(BaseHTTPRequestHandler):
                 self._factory_response_started = False
                 original_timeout = self.connection.gettimeout()
                 try:
-                    with _Deadline(_FACTORY_TOTAL_SECONDS, self._client_gone):
+                    with _Deadline(_factory_total_seconds(len(raw)), self._client_gone):
                         self._failover(rid, payload, res, t0)
                 except TimeoutError:
                     res["note"] += " factory_deadline_exceeded"
@@ -717,7 +722,11 @@ class H(BaseHTTPRequestHandler):
             if (res["fails"] or FACTORY_FREE_MODELS is not None) and self._client_gone():
                 res["note"] += " client-gone"
                 return
-            timeout = _remaining(TTFB)
+            # A strict non-streaming model may need the whole remaining
+            # generation budget before headers or the first body byte.
+            # Ordinary Qwen and strict streaming retain the TTFB cap.
+            ttfb = _remaining() if FACTORY_FREE_MODELS is not None and not payload.get("stream") else TTFB
+            timeout = _remaining(ttfb)
             payload["model"] = model
             body = json.dumps(payload).encode()
             req = urllib.request.Request(self._url(), data=body, headers=self._headers(len(body)), method="POST")
@@ -731,7 +740,7 @@ class H(BaseHTTPRequestHandler):
                 if FACTORY_FREE_MODELS is not None:
                     with e:
                         try:
-                            _set_timeout(e.fp, _remaining(TTFB))
+                            _set_timeout(e.fp, _remaining(ttfb))
                             last_body = e.read()
                         except (OSError, http.client.HTTPException):
                             if e.code in RETRY_CODES:
@@ -766,7 +775,7 @@ class H(BaseHTTPRequestHandler):
                         return
                     self._remaining_for_model(model, rid, res)
                 last_code = 504
-                why = f"ttfb>{TTFB:g}s (no headers)" if "timed out" in str(e) else short(str(e), 120)
+                why = f"ttfb>{ttfb:g}s (no headers)" if "timed out" in str(e) else short(str(e), 120)
                 last_body = json.dumps({"error": {"message": f"{model}: {why}"}}).encode()
                 cooldown[model] = time.time() + COOLDOWN
                 res["fails"] += 1
@@ -788,9 +797,9 @@ class H(BaseHTTPRequestHandler):
                     if scan.started:  # non-stream body is arriving: generation is done
                         left = IDLE
                     else:
-                        left = TTFB - (time.monotonic() - t_try)
+                        left = ttfb - (time.monotonic() - t_try)
                         if left <= 0:
-                            err = f"ttfb>{TTFB:g}s"
+                            err = f"ttfb>{ttfb:g}s"
                             break
                     _set_timeout(resp, _remaining(left))
                     chunk = resp.read1(65536)
@@ -806,7 +815,7 @@ class H(BaseHTTPRequestHandler):
                         res["note"] += " client-gone"
                         return
             except Exception as e:  # noqa: BLE001
-                err = f"ttfb>{TTFB:g}s" if isinstance(e, TimeoutError) else short(str(e) or type(e).__name__, 120)
+                err = f"ttfb>{ttfb:g}s" if isinstance(e, TimeoutError) else short(str(e) or type(e).__name__, 120)
             try:
                 self._remaining_for_model(model, rid, res, headers_received=True)
             except TimeoutError:
@@ -918,9 +927,9 @@ def main() -> int:
     _FACTORY_TOTAL_SECONDS = _FACTORY_DEFAULT_TOTAL_SECONDS
     if total is not None:
         if ("QWEN_ROT_FACTORY_FREE_SNAPSHOT" not in os.environ
-                or re.fullmatch(r"[0-9]{2,3}", total) is None
-                or not 60 <= int(total) <= 240):
-            print("Factory total deadline requires strict profile and 60..240 seconds", file=sys.stderr)
+                or re.fullmatch(r"[0-9]{3}", total) is None
+                or not 300 <= int(total) <= 540):
+            print("Factory total deadline requires strict profile and 300..540 seconds", file=sys.stderr)
             return 1
         _FACTORY_TOTAL_SECONDS = float(total)
     exact = os.environ.get("QWEN_ROT_FACTORY_NATIVE_EXACT")
