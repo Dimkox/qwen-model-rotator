@@ -7,7 +7,7 @@ import unittest
 import urllib.error
 from email.message import Message
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import failover_proxy as fp
 import sync_free_models as sync
@@ -28,6 +28,8 @@ def make_handler(body=b"", path="/chat/completions"):
     handler.headers["Content-Length"] = str(len(body))
     handler.headers["Content-Type"] = "application/json"
     handler.rfile = io.BytesIO(body)
+    handler.connection = Mock()
+    handler.connection.gettimeout.return_value = None
     handler.responses = []
     handler._send_error_body = lambda code, body, headers=None: handler.responses.append((code, body))
     handler._client_gone = lambda: False
@@ -294,8 +296,9 @@ class FactoryFreeProfileTests(unittest.TestCase):
             return FakeResponse(request["model"])
 
         with patch.object(fp, "_open_upstream", side_effect=fake_open), \
-                patch.object(fp.threading, "Thread", side_effect=AssertionError("unexpected settings switch")):
+                patch.object(fp, "switch_to") as switch:
             handler = self.post(payload(MODELS[-1]))
+        switch.assert_not_called()
         self.assertEqual(self.calls, list(MODELS[:2]))
         self.assertEqual(handler.responses, [(200, b"success")])
 
