@@ -29,6 +29,51 @@ python3 /path/to/updated/sync_free_models.py --root /path/to/staged/model-cache
 
 This queries the public OpenRouter model catalog (no API key or inference), filters for `:free` IDs with zero prompt/completion pricing, tool support and at least 32768 context tokens, preserves existing eligible preference order, excludes the deny list, appends new eligible models, and removes unavailable managed models. On HTTP/invalid/too-small results it exits nonzero and keeps the previous lists; the installer must not publish the failed staged cache or overwrite the live one. On success publish the staged files via the normal installation/update procedure. Do not commit the generated model list back to Git. Factory does not enable `qwen-sync-free.timer`; the legacy user timer remains available for a standalone Qwen installation only.
 
+### Optional strict Factory rotator
+
+Ordinary Qwen mode is unchanged. For a dedicated Factory inference slot, the
+existing staged update can additionally generate a private canonical model
+snapshot from the same freshly resolved eligible set and preference order:
+
+```sh
+python3 /path/to/updated/sync_free_models.py --root /path/to/staged/model-cache --factory-free-snapshot
+```
+
+This stages `factory-free-models.txt` alongside the ordinary files. The snapshot
+contains only qualified canonical `provider/model:free` IDs; unmanaged aliases
+(including `openrouter/free`), paid IDs and stale or denied candidates never enter
+it. A failed stage preserves all previous files; do not activate an unsuccessful
+update. No inference or credentials are required to refresh the public catalog.
+
+Use the actual successfully updated snapshot (not a committed or hand-written
+model list) for a distinct, explicitly configured rotator process. Set
+`QWEN_ROT_FACTORY_FREE_SNAPSHOT` to its absolute private mode-0600 path and use a
+separate local port for the approved model proxy. The strict snapshot path
+must have no symlink ancestry and only trusted owner-controlled directories.
+By default the strict instance connects directly; where the existing approved
+local HTTPS route is required, explicitly set
+`QWEN_ROT_FACTORY_HTTPS_PROXY=http://127.0.0.1:11080` for that service only.
+No other value is allowed, and inherited HTTP/HTTPS proxy variables are
+ignored in strict mode. If an explicit route would be bypassed by NO_PROXY,
+the strict instance refuses rather than silently changing to direct access.
+The ordinary Qwen service and its proxy environment are unchanged.
+
+Strict mode accepts only the OpenRouter HTTPS API origin/path, exact chat-completions routes, canonical model
+IDs in that snapshot, and the current Factory text-chat request fields. It
+rejects alternate models, routing overrides, plugins, raw/unstructured
+requests and other routes before forwarding. It never follows redirects or
+changes Qwen settings. The generic Qwen process remains untouched.
+
+The strict profile loads the snapshot exactly once at startup and retries only
+its frozen candidates. A consumer must use the same qualified list, request a
+model in it, and keep its existing per-slot proxy/socket/lock/journal. During
+the normal update, replace the staged catalog and restart the dedicated rotator
+and its consumers together at a safe boundary. Do not silently reuse the old
+snapshot as a new qualification, append an unqualified model to avoid a refusal,
+or enable the strict profile for a legacy client whose fixed requested ID is
+absent from the snapshot. No additional key, paid fallback, or alternate
+upstream is required.
+
 Tests: `python3 -m pytest -q` (fake upstream, no network).
 
 ## Logs
