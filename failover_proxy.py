@@ -54,6 +54,7 @@ _ids = itertools.count(1)
 active = 0  # requests in flight (visible in logs, checked by tests for stuck threads)
 FACTORY_FREE_MODELS: tuple[str, ...] | None = None
 FACTORY_PACKET_SELECTOR = False
+FACTORY_NATIVE_EXACT = False
 _FACTORY_PACKET_NOMINAL = "recursive/flint-v1.1:free"
 FACTORY_HTTPS_PROXY: str | None = None
 _FACTORY_APPROVED_PROXY = "http://127.0.0.1:11080"
@@ -330,6 +331,10 @@ def candidates(asked: str) -> list[str]:
     if FACTORY_FREE_MODELS is not None:
         if not _factory_requested_model(asked):
             return []
+        # Native qualification binds the observed model to one exact granted ID.
+        # The separately enabled packet nominal selector retains its ordered failover.
+        if FACTORY_NATIVE_EXACT and not (FACTORY_PACKET_SELECTOR and asked == _FACTORY_PACKET_NOMINAL):
+            return [asked]
     elif asked and asked not in order:
         order = order + [asked]
     now = time.time()
@@ -894,7 +899,12 @@ class H(BaseHTTPRequestHandler):
 
 
 def main() -> int:
-    global FACTORY_FREE_MODELS, FACTORY_HTTPS_PROXY, FACTORY_PACKET_SELECTOR
+    global FACTORY_FREE_MODELS, FACTORY_HTTPS_PROXY, FACTORY_PACKET_SELECTOR, FACTORY_NATIVE_EXACT
+    exact = os.environ.get("QWEN_ROT_FACTORY_NATIVE_EXACT")
+    if exact is not None and (exact != "1" or "QWEN_ROT_FACTORY_FREE_SNAPSHOT" not in os.environ):
+        print("Factory native exact mode requires strict Factory profile", file=sys.stderr)
+        return 1
+    FACTORY_NATIVE_EXACT = exact == "1"
     selector = os.environ.get("QWEN_ROT_FACTORY_PACKET_SELECTOR")
     if selector is not None and (selector != "1" or "QWEN_ROT_FACTORY_FREE_SNAPSHOT" not in os.environ):
         print("Factory packet selector requires strict Factory profile", file=sys.stderr)

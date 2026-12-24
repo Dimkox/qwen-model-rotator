@@ -71,6 +71,7 @@ class FactoryFreeProfileTests(unittest.TestCase):
         patch.object(fp, "cooldown", {}).start()
         patch.object(fp, "UPSTREAM", "https://openrouter.ai/api/v1").start()
         patch.object(fp, "FACTORY_PACKET_SELECTOR", False).start()
+        patch.object(fp, "FACTORY_NATIVE_EXACT", False).start()
 
     def configure(self):
         snapshot = fp.load_factory_free_snapshot(self.snapshot)
@@ -139,6 +140,57 @@ class FactoryFreeProfileTests(unittest.TestCase):
             self.assertNotIn(nominal, seen)
             self.assertEqual(self.post(payload("vendor/unqualified:free")).responses[0][0], 400)
             self.assertEqual(seen, list(MODELS[:2]))
+
+    def test_native_exact_model_uses_only_requested_qualified_model(self):
+        self.configure()
+        nominal = fp._FACTORY_PACKET_NOMINAL
+        seen = []
+
+        def fail(req, timeout):
+            seen.append(json.loads(req.data)["model"])
+            raise urllib.error.HTTPError(req.full_url, 429, "rate", {}, io.BytesIO(b"rate"))
+
+        with patch.object(fp, "FACTORY_NATIVE_EXACT", True, create=True), \
+                patch.object(fp, "FACTORY_PACKET_SELECTOR", True), \
+                patch.object(fp, "_open_upstream", side_effect=fail):
+            self.assertEqual(self.post(payload(MODELS[-1])).responses[0][0], 429)
+            self.assertEqual(seen, [MODELS[-1]])
+            self.assertEqual(self.post(payload("vendor/unqualified:free")).responses[0][0], 400)
+            self.assertEqual(seen, [MODELS[-1]])
+            self.assertEqual(set(fp.candidates(nominal)), set(MODELS))
+
+    def test_native_exact_success_does_not_replace_requested_model(self):
+        self.configure()
+        seen = []
+
+        def fake_open(req, timeout):
+            model = json.loads(req.data)["model"]
+            seen.append(model)
+            return FakeResponse(model)
+
+        with patch.object(fp, "FACTORY_NATIVE_EXACT", True, create=True), \
+                patch.object(fp, "_open_upstream", side_effect=fake_open):
+            self.assertEqual(self.post(payload(MODELS[-1])).responses, [(200, b"success")])
+            self.assertEqual(seen, [MODELS[-1]])
+
+    def test_native_exact_startup_refuses_invalid_or_non_strict_mode(self):
+        for env in ({"QWEN_ROT_FACTORY_NATIVE_EXACT": "1"},
+                    {"QWEN_ROT_FACTORY_NATIVE_EXACT": "true", "QWEN_ROT_FACTORY_FREE_SNAPSHOT": str(self.snapshot)}):
+            with self.subTest(env=env), patch.dict(fp.os.environ, env, clear=True), \
+                    patch.object(fp, "ThreadingHTTPServer") as server, patch.object(fp.r, "set_paths"):
+                self.assertEqual(fp.main(), 1)
+                server.assert_not_called()
+
+    def test_native_exact_startup_uses_strict_snapshot_and_preserves_packet_selector(self):
+        env = {"QWEN_ROT_FACTORY_FREE_SNAPSHOT": str(self.snapshot),
+               "QWEN_ROT_FACTORY_NATIVE_EXACT": "1", "QWEN_ROT_FACTORY_PACKET_SELECTOR": "1"}
+        with patch.dict(fp.os.environ, env, clear=True), patch.object(fp, "ThreadingHTTPServer") as server, \
+                patch.object(fp.r, "set_paths"), patch.object(fp, "FACTORY_FREE_MODELS", None), \
+                patch.object(fp, "FACTORY_HTTPS_PROXY", None):
+            self.assertEqual(fp.main(), 0)
+            self.assertEqual(fp.candidates(MODELS[-1]), [MODELS[-1]])
+            self.assertEqual(fp.candidates(fp._FACTORY_PACKET_NOMINAL), list(MODELS))
+        server.return_value.serve_forever.assert_called_once_with()
 
     def test_packet_selector_refuses_without_strict_snapshot(self):
         with patch.dict("os.environ", {"QWEN_ROT_FACTORY_PACKET_SELECTOR": "1"}, clear=True), patch.object(fp, "ThreadingHTTPServer") as server:
