@@ -194,6 +194,26 @@ class FactoryFreeProfileTests(unittest.TestCase):
             self.assertEqual(fp.candidates(fp._FACTORY_PACKET_NOMINAL), list(MODELS))
         server.return_value.serve_forever.assert_called_once_with()
 
+    def test_strict_total_deadline_has_bounded_explicit_override(self):
+        base = {"QWEN_ROT_FACTORY_FREE_SNAPSHOT": str(self.snapshot)}
+        with patch.object(fp, "ThreadingHTTPServer") as server, patch.object(fp.r, "set_paths"), \
+                patch.object(fp, "FACTORY_FREE_MODELS", None), patch.object(fp, "FACTORY_HTTPS_PROXY", None), \
+                patch.object(fp, "_FACTORY_TOTAL_SECONDS", 60.0):
+            with patch.dict(fp.os.environ, dict(base, QWEN_ROT_FACTORY_TOTAL_SECONDS="240"), clear=True):
+                self.assertEqual(fp.main(), 0)
+                self.assertEqual(fp._FACTORY_TOTAL_SECONDS, 240.0)
+            with patch.dict(fp.os.environ, base, clear=True):
+                self.assertEqual(fp.main(), 0)
+                self.assertEqual(fp._FACTORY_TOTAL_SECONDS, 60.0)
+            server.reset_mock()
+            for env in (
+                    {"QWEN_ROT_FACTORY_TOTAL_SECONDS": "180"},
+                    *(dict(base, QWEN_ROT_FACTORY_TOTAL_SECONDS=value)
+                      for value in ("0", "59", "241", "inf", "180.0", " 180"))):
+                with self.subTest(env=env), patch.dict(fp.os.environ, env, clear=True):
+                    self.assertEqual(fp.main(), 1)
+                    server.assert_not_called()
+
     def test_packet_selector_refuses_without_strict_snapshot(self):
         with patch.dict("os.environ", {"QWEN_ROT_FACTORY_PACKET_SELECTOR": "1"}, clear=True), patch.object(fp, "ThreadingHTTPServer") as server:
             self.assertEqual(fp.main(), 1)
