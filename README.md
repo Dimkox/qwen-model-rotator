@@ -106,3 +106,19 @@ selector when absent from the snapshot, is never added or sent to OpenRouter.
 All other unqualified selectors remain rejected. The response identity is not
 rewritten. This opt-in is not a pricing or usage attestation; do not activate
 it in Factory until the actual-model accounting path is separately qualified.
+
+### Native exact model selection (disabled by default)
+
+For an explicitly qualified native writer whose accounting binds the returned
+model to its requested ID, set `QWEN_ROT_FACTORY_NATIVE_EXACT=1` only together
+with the strict qualified free snapshot. A listed request uses precisely that
+model; a failed request is returned as a failure, not silently replaced by
+another model. An unlisted or paid model remains refused. There is no response
+identity rewriting and no new model source or route.
+
+When the separate packet selector is enabled, its reserved logical Flint
+selector continues to rotate over the same qualified free snapshot; select a
+different actual model ID for the native profile in mixed mode. Without the
+native exact opt-in the existing rotation order is unchanged. This option is
+not a live qualification or authorization; activate only after exact review,
+model usage compatibility and the normal deployment gates.
