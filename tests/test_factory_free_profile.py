@@ -199,17 +199,18 @@ class FactoryFreeProfileTests(unittest.TestCase):
         with patch.object(fp, "ThreadingHTTPServer") as server, patch.object(fp.r, "set_paths"), \
                 patch.object(fp, "FACTORY_FREE_MODELS", None), patch.object(fp, "FACTORY_HTTPS_PROXY", None), \
                 patch.object(fp, "_FACTORY_TOTAL_SECONDS", 60.0):
-            with patch.dict(fp.os.environ, dict(base, QWEN_ROT_FACTORY_TOTAL_SECONDS="240"), clear=True):
+            with patch.dict(fp.os.environ, dict(base, QWEN_ROT_FACTORY_TOTAL_SECONDS="300"), clear=True):
                 self.assertEqual(fp.main(), 0)
-                self.assertEqual(fp._FACTORY_TOTAL_SECONDS, 240.0)
-            with patch.dict(fp.os.environ, base, clear=True):
-                self.assertEqual(fp.main(), 0)
-                self.assertEqual(fp._FACTORY_TOTAL_SECONDS, 60.0)
+                self.assertEqual(fp._FACTORY_TOTAL_SECONDS, 300.0)
+            for env in (base, dict(base, QWEN_ROT_FACTORY_TOTAL_SECONDS="540")):
+                with patch.dict(fp.os.environ, env, clear=True):
+                    self.assertEqual(fp.main(), 0)
+                    self.assertEqual(fp._FACTORY_TOTAL_SECONDS, 540.0)
             server.reset_mock()
             for env in (
-                    {"QWEN_ROT_FACTORY_TOTAL_SECONDS": "180"},
+                    {"QWEN_ROT_FACTORY_TOTAL_SECONDS": "300"},
                     *(dict(base, QWEN_ROT_FACTORY_TOTAL_SECONDS=value)
-                      for value in ("0", "59", "241", "inf", "180.0", " 180"))):
+                      for value in ("0", "180", "240", "299", "541", "inf", "300.0", " 300"))):
                 with self.subTest(env=env), patch.dict(fp.os.environ, env, clear=True):
                     self.assertEqual(fp.main(), 1)
                     server.assert_not_called()

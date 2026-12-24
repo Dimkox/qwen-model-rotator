@@ -18,6 +18,7 @@ class FactoryDeadlineTests(unittest.TestCase):
     def setUp(self):
         self.addCleanup(patch.stopall)
         patch.object(fp, "FACTORY_FREE_MODELS", MODELS).start()
+        patch.object(fp, "_FACTORY_TOTAL_SECONDS", 60.0).start()
         patch.object(fp, "log").start()
         patch.object(fp, "cooldown", {}).start()
         self.now = 100.0
@@ -211,6 +212,77 @@ class FactoryDeadlineTests(unittest.TestCase):
         with patch.object(fp, "_open_upstream") as upstream:
             handler.do_POST()
         upstream.assert_not_called()
+
+
+class AdaptiveDeadlineTests(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(patch.stopall)
+        patch.object(fp, "FACTORY_FREE_MODELS", MODELS).start()
+        patch.object(fp, "log").start()
+        patch.object(fp, "cooldown", {}).start()
+        patch.object(fp, "TTFB", 180).start()
+        self.now = 100.0
+        patch.object(fp.time, "monotonic", side_effect=lambda: self.now).start()
+
+    def post(self, size=None, **extra):
+        body = json.dumps(payload(**extra)).encode()
+        if size is not None:
+            body += b" " * (size - len(body))
+        handler = make_handler(body)
+        handler.do_POST()
+        return handler
+
+    def test_strict_budget_uses_exact_received_byte_boundaries(self):
+        for size, expected in ((1024, 300), (32768, 300), (32769, 330),
+                               (65536, 330), (65537, 360), (262145, 540),
+                               (1048576, 540)):
+            with self.subTest(size=size):
+                with patch.object(fp, "_open_upstream", return_value=FakeResponse(MODELS[0])) as upstream:
+                    self.assertEqual(self.post(size).responses, [(200, b"success")])
+                self.assertEqual(upstream.call_args.kwargs["timeout"], expected)
+
+    def test_explicit_ceiling_bounds_large_requests(self):
+        with patch.object(fp, "_FACTORY_TOTAL_SECONDS", 375), \
+                patch.object(fp, "_open_upstream", return_value=FakeResponse(MODELS[0])) as upstream:
+            self.assertEqual(self.post(1048576).responses, [(200, b"success")])
+        self.assertEqual(upstream.call_args.kwargs["timeout"], 375)
+
+    def test_nonstream_generation_after_old_ttfb_succeeds(self):
+        response = FakeResponse(MODELS[0])
+        calls = []
+
+        def upstream(_req, timeout):
+            calls.append(timeout)
+            self.now += 200
+            return response
+
+        with patch.object(fp, "_open_upstream", side_effect=upstream):
+            self.assertEqual(self.post().responses, [(200, b"success")])
+        self.assertEqual(calls, [300])
+
+    def test_nonstream_retry_has_only_remaining_budget(self):
+        calls = []
+
+        def upstream(req, timeout):
+            calls.append(timeout)
+            if len(calls) == 1:
+                self.now += 200
+                raise TimeoutError("synthetic upstream failure")
+            return FakeResponse(json.loads(req.data)["model"])
+
+        with patch.object(fp, "_open_upstream", side_effect=upstream):
+            self.assertEqual(self.post().responses, [(200, b"success")])
+        self.assertEqual(calls, [300, 100])
+
+    def test_legacy_and_strict_streaming_keep_ttfb_cap(self):
+        for strict, stream in ((False, False), (True, True)):
+            with self.subTest(strict=strict, stream=stream), \
+                    patch.object(fp, "FACTORY_FREE_MODELS", MODELS if strict else None), \
+                    patch.object(fp, "candidates", return_value=[MODELS[0]]), \
+                    patch.object(fp, "switch_to"), \
+                    patch.object(fp, "_open_upstream", return_value=FakeResponse(MODELS[0])) as upstream:
+                self.assertEqual(self.post(stream=stream).responses, [(200, b"success")])
+                self.assertEqual(upstream.call_args.kwargs["timeout"], 180)
 
 
 class SocketDeadlineTests(unittest.TestCase):
