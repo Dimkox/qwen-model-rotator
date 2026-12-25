@@ -233,13 +233,20 @@ class AdaptiveDeadlineTests(unittest.TestCase):
         return handler
 
     def test_strict_budget_uses_exact_received_byte_boundaries(self):
-        for size, expected in ((1024, 300), (32768, 300), (32769, 330),
-                               (65536, 330), (65537, 360), (262145, 540),
-                               (1048576, 540)):
+        for size, expected in ((1024, 300), (16384, 300), (16385, 420), (32768, 420),
+                               (32769, 540), (43 * 1024, 540), (1048576, 540)):
             with self.subTest(size=size):
                 with patch.object(fp, "_open_upstream", return_value=FakeResponse(MODELS[0])) as upstream:
                     self.assertEqual(self.post(size).responses, [(200, b"success")])
                 self.assertEqual(upstream.call_args.kwargs["timeout"], expected)
+
+    def test_43k_connected_response_after_old_330s_boundary_succeeds(self):
+        def upstream(_req, timeout):
+            self.assertEqual(timeout, 540)
+            self.now += 400
+            return FakeResponse(MODELS[0])
+        with patch.object(fp, "_open_upstream", side_effect=upstream):
+            self.assertEqual(self.post(43 * 1024).responses, [(200, b"success")])
 
     def test_explicit_ceiling_bounds_large_requests(self):
         with patch.object(fp, "_FACTORY_TOTAL_SECONDS", 375), \
