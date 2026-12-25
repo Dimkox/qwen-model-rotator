@@ -175,6 +175,38 @@ class FactoryFreeProfileTests(unittest.TestCase):
             self.assertEqual(self.post(payload(MODELS[-1])).responses, [(200, b"success")])
             self.assertEqual(seen, [MODELS[-1]])
 
+    def test_native_exact_positional_schema_is_the_only_new_admitted_shape(self):
+        self.configure()
+        schema = {"type": "json_schema", "json_schema": {"name": "getzilla_positional_edits",
+            "strict": True, "schema": {"type": "object", "properties": {"edits": {"type": "array",
+            "items": {"type": "object", "properties": {"path": {"type": "string"},
+            "start_line": {"type": "integer"}, "end_line": {"type": "integer"},
+            "new": {"type": "string"}}, "required": ["path", "start_line", "end_line", "new"],
+            "additionalProperties": False}}}, "required": ["edits"], "additionalProperties": False}}}
+        seen = []
+
+        def fake_open(req, timeout):
+            request = json.loads(req.data)
+            seen.append(request)
+            return FakeResponse(request["model"])
+
+        with patch.object(fp, "FACTORY_NATIVE_EXACT", True), patch.object(fp, "FACTORY_PACKET_SELECTOR", True), \
+                patch.object(fp, "_open_upstream", side_effect=fake_open):
+            self.assertEqual(self.post(payload(MODELS[-1], response_format=schema)).responses, [(200, b"success")])
+            self.assertEqual(seen, [payload(MODELS[-1], response_format=schema)])
+            altered = json.loads(json.dumps(schema)); altered["json_schema"]["strict"] = 1
+            for body in (payload(MODELS[-1], response_format=altered),
+                         payload(MODELS[-1], response_format={"type": "json_object"}),
+                         payload(MODELS[-1], response_format=schema, stream=True),
+                         payload(fp._FACTORY_PACKET_NOMINAL, response_format=schema),
+                         payload("vendor/unknown:free", response_format=schema)):
+                with self.subTest(body=body):
+                    self.assertEqual(self.post(body).responses[0][0], 400)
+            self.assertEqual(len(seen), 1)
+        with patch.object(fp, "FACTORY_NATIVE_EXACT", False), patch.object(fp, "_open_upstream",
+                side_effect=AssertionError("unexpected upstream")):
+            self.assertEqual(self.post(payload(MODELS[-1], response_format=schema)).responses[0][0], 400)
+
     def test_native_exact_startup_refuses_invalid_or_non_strict_mode(self):
         for env in ({"QWEN_ROT_FACTORY_NATIVE_EXACT": "1"},
                     {"QWEN_ROT_FACTORY_NATIVE_EXACT": "true", "QWEN_ROT_FACTORY_FREE_SNAPSHOT": str(self.snapshot)}):

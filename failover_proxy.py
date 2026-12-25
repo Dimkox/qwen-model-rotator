@@ -251,6 +251,30 @@ def _factory_requested_model(asked: object) -> bool:
                  (FACTORY_PACKET_SELECTOR and asked == _FACTORY_PACKET_NOMINAL)))
 
 
+# This is a versioned wire contract, not an arbitrary structured-output
+# capability. Keep native exact mode isolated from the packet selector.
+_NATIVE_POSITIONAL_FORMAT = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "getzilla_positional_edits", "strict": True,
+        "schema": {"type": "object", "properties": {"edits": {"type": "array", "items": {
+            "type": "object", "properties": {"path": {"type": "string"}, "start_line": {"type": "integer"},
+                "end_line": {"type": "integer"}, "new": {"type": "string"}},
+            "required": ["path", "start_line", "end_line", "new"], "additionalProperties": False,
+        }}}, "required": ["edits"], "additionalProperties": False},
+    },
+}
+
+
+def _exact_native_position_format(payload):
+    asked = payload["model"]
+    return (FACTORY_NATIVE_EXACT and asked in FACTORY_FREE_MODELS
+            and not (FACTORY_PACKET_SELECTOR and asked == _FACTORY_PACKET_NOMINAL)
+            and payload.get("stream", False) is False
+            and json.dumps(payload["response_format"], sort_keys=True, separators=(",", ":"), allow_nan=False)
+            == json.dumps(_NATIVE_POSITIONAL_FORMAT, sort_keys=True, separators=(",", ":"), allow_nan=False))
+
+
 def _factory_payload(raw: bytes) -> dict:
     def pairs(items):
         result = {}
@@ -267,10 +291,12 @@ def _factory_payload(raw: bytes) -> dict:
     # This dedicated Factory text-chat profile starts with the landing slot.
     # Alternate model arrays, routing overrides, plugins and tools are not in
     # this closed profile and must never reach OpenRouter.
-    if (type(payload) is not dict or set(payload) - {"model", "stream", "messages", "max_tokens"}
+    if (type(payload) is not dict or set(payload) - {"model", "stream", "messages", "max_tokens", "response_format"}
             or not _factory_requested_model(payload.get("model"))
             or type(payload.get("stream", False)) is not bool):
         raise ValueError("Factory profile rejected")
+    if "response_format" in payload and not _exact_native_position_format(payload):
+        raise ValueError("Factory response format rejected")
     messages = payload.get("messages")
     if (not isinstance(messages, list) or not messages
             or any(type(message) is not dict or set(message) != {"role", "content"}
