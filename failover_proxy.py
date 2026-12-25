@@ -123,7 +123,7 @@ class _Deadline:
 
 def _factory_total_seconds(body_bytes: int) -> float:
     """One bounded total budget based on the exact admitted request size."""
-    return min(_FACTORY_TOTAL_SECONDS, 300 + 30 * ((max(1, body_bytes) - 1) // 32768))
+    return min(_FACTORY_TOTAL_SECONDS, 300 + 120 * ((max(1, body_bytes) - 1) // 16384))
 
 
 def _remaining(cap=float("inf")):
